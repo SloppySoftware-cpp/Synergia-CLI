@@ -35,7 +35,8 @@ realpath koinos/quota_probe.py</pre><p class="muted">With the owner's approval, 
 </main><script>
 "use strict";
 const $=id=>document.getElementById(id);
-let snapshot=null,source="none",timer=null;
+let snapshot=null,source="none",timer=null,generation=0;
+const privateOrigin=location.protocol==="https:"||["127.0.0.1","localhost"].includes(location.hostname);
 const finite=n=>typeof n==="number"&&Number.isFinite(n);
 function validate(data){
  if(!data||typeof data!=="object"||data.source!=="claude_code_statusline"||!finite(data.observed_at)||!data.windows||typeof data.windows!=="object")throw Error("Invalid sanitized snapshot.");
@@ -63,28 +64,35 @@ function render(){
   $(prefix+"Reset").textContent=valid?"Resets "+new Date(w.resets_at*1000).toLocaleString():"Unknown / missing / expired";
  }
 }
-function stop(){if(timer!==null)clearInterval(timer);timer=null;}
+function stop(){generation++;if(timer!==null)clearInterval(timer);timer=null;}
 async function readServer(){
+ if(!privateOrigin)return;
+ const requestGeneration=generation;
  if(!$("consent").checked){stop();source="none";snapshot=null;render();$("status").textContent="Owner approval is required.";return;}
  try{
   const r=await fetch("/api/snapshot",{cache:"no-store",credentials:"same-origin"});
   if(!r.ok)throw Error("No server snapshot available.");
-  snapshot=validate(await r.json());source="server";
+  const incoming=validate(await r.json());
+  if(requestGeneration!==generation||!$("consent").checked)return;
+  snapshot=incoming;source="server";
   $("status").textContent="Server snapshot received. This is usage observation only.";
- }catch(e){snapshot=null;source="none";$("status").textContent="Server snapshot unavailable. Import a sanitized snapshot instead.";}
+ }catch(e){if(requestGeneration!==generation)return;snapshot=null;source="none";$("status").textContent="Server snapshot unavailable. Import a sanitized snapshot instead.";}
  render();
 }
 $("pilot").addEventListener("submit",async e=>{
  e.preventDefault();stop();
+ if(!privateOrigin){$("status").textContent="LAN HTTP is preview only. Use the SSH tunnel for real data.";return;}
+ const requestGeneration=generation;
  if(!$("consent").checked){$("status").textContent="Owner approval is required.";return;}
  const f=$("file").files[0];
  if(!f||f.size>16384){$("status").textContent="Choose a sanitized JSON file up to 16 KB.";return;}
- try{snapshot=validate(JSON.parse(await f.text()));source="file";$("status").textContent="Snapshot loaded locally. No file was uploaded.";render();}
- catch(e){snapshot=null;source="none";render();$("status").textContent="Invalid snapshot. Use the collector's sanitized output.";}
+ try{const incoming=validate(JSON.parse(await f.text()));if(requestGeneration!==generation||!$("consent").checked)return;snapshot=incoming;source="file";$("status").textContent="Snapshot loaded locally. No file was uploaded.";render();}
+ catch(e){if(requestGeneration!==generation)return;snapshot=null;source="none";render();$("status").textContent="Invalid snapshot. Use the collector's sanitized output.";}
 });
 $("refresh").addEventListener("click",()=>{stop();if(!$("consent").checked){$("status").textContent="Owner approval is required.";return;}readServer();timer=setInterval(readServer,30000);});
 $("demo").addEventListener("click",()=>{stop();const now=Math.floor(Date.now()/1000);snapshot={source:"claude_code_statusline",observed_at:now,windows:{five_hour:{used_percentage:22,resets_at:now+7200},seven_day:{used_percentage:43,resets_at:now+172800}}};source="demo";$("status").textContent="Synthetic example only. No real account queried.";render();});
 $("clear").addEventListener("click",()=>{stop();snapshot=null;source="none";$("pilot").reset();$("status").textContent="Pilot cleared.";render();});
 $("consent").addEventListener("change",()=>{if(!$("consent").checked&&source!=="demo"){stop();snapshot=null;source="none";render();}});
+if(!privateOrigin){for(const el of $("pilot").querySelectorAll("input,select,button[type=submit],#refresh"))el.disabled=true;$("status").textContent="LAN HTTP preview only. Open the private SSH tunnel for account data.";}
 setInterval(render,10000);render();
 </script></body></html>
