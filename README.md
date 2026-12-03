@@ -153,3 +153,13 @@ Generated remote `.code-workspace` and `.sh` files remain under `~/.cache/claude
 ## Synergia CLI resource-sharing prototype
 
 See [Synergia CLI setup and pilot guide](koinos/README.md) for reusable workspace launch, local CPU/RAM monitoring and the official Claude analytics access check. The prototype does not share personal Claude accounts or store SSH passwords. See [LICENSE](LICENSE) for licensing.
+
+## Claude Code usage monitoring (OpenTelemetry)
+
+See [MONITORING.md](MONITORING.md) for the centralized, consent-based usage
+monitoring platform: a metrics-only OpenTelemetry stack
+([`telemetry/`](telemetry/README.md)), an authenticated usage API
+([`backend/`](backend/README.md)), and the Synergia dashboard
+([`frontend/`](frontend/README.md)). It records observed consumption only (no
+prompts, responses, or credentials), keeps subscription quota separate, and keeps
+the unauthenticated LAN frontend demo-only.

@@ -1,0 +1,12 @@
+[Unit]
+Description=Synergia CLI frontend (loopback live, reach via SSH tunnel)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/Synergia-CLI/frontend
+ExecStart=/usr/bin/python3 -m http.server 5186 --bind 127.0.0.1 --directory %h/Synergia-CLI/frontend/dist
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

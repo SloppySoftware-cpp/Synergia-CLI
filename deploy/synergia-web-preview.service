@@ -1,0 +1,15 @@
+[Unit]
+Description=Synergia CLI frontend (LAN preview, demo-only by origin)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/Synergia-CLI/frontend
+# Binds the LAN IP. The app forces demo mode on any non-loopback / non-HTTPS
+# origin, so this preview never shows live employee data. Coexists with the
+# loopback live unit (same port, different bind address).
+ExecStart=/usr/bin/python3 -m http.server 5186 --bind 192.168.70.32 --directory %h/Synergia-CLI/frontend/dist
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
