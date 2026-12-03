@@ -1,0 +1,12 @@
+[Unit]
+Description=Synergia CLI dashboard (loopback live data, reach via SSH tunnel)
+
+[Service]
+WorkingDirectory=%h/Synergia-CLI
+EnvironmentFile=-%h/.config/synergia/synergia.env
+ExecStart=%h/Synergia-CLI/deploy/run-live.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

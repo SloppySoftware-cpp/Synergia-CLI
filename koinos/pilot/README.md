@@ -1,5 +1,20 @@
 # Synergia CLI — manager-account pilot
 
+## Current status (verified 2026-12-03)
+- The INGSOL org is on the claude.ai **Team** plan. Claude Code reports 5-hour and weekly `rate_limits` only for Pro, Max and Ultra, so the collector records empty windows for Team seats. This is expected.
+- No documented Anthropic API returns per-seat remaining quota for Team or Enterprise.
+- Per-user historical activity is available through the Enterprise Analytics API (`/v1/organizations/analytics/users`, key scope `read:analytics`) or, for Console API orgs, the Admin API (`/v1/organizations/usage_report/claude_code`). Neither is available on Team.
+
+## Running services (systemd user units, survive logout and reboot)
+| Service | Address | Data |
+|---|---|---|
+| `synergia-preview` | http://192.168.70.32:5176 | Demo only |
+| `synergia-live` | 127.0.0.1:5176 (SSH tunnel) | Quota snapshot, analytics if a key is set |
+
+Install or update: `cp deploy/synergia-*.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now synergia-preview synergia-live`.
+Add an analytics key in `~/.config/synergia/synergia.env` (mode 600), then `systemctl --user restart synergia-live`. The key stays on the server; the browser only receives aggregated rows.
+LAN access requires port 5176/tcp to be open on the host firewall (administrator action).
+
 ## What we need
 - The manager's explicit approval for usage monitoring only.
 - Claude subscription type (Pro, Max, Ultra, Team, Enterprise, Console API or unknown).
