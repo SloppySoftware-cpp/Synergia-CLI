@@ -1,0 +1,13 @@
+[Unit]
+Description=Synergia CLI usage API (FastAPI, loopback live; reach via SSH tunnel)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/Synergia-CLI/backend
+EnvironmentFile=-%h/.config/synergia/synergia.env
+ExecStart=%h/Synergia-CLI/deploy/run-api.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

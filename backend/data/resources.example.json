@@ -1,0 +1,3 @@
+[
+  {"name": "dev-pool-01", "ssh_alias": "dev-pool", "owner": "Shared", "team": "DigitalX", "notes": "Authorized shared compute", "added_at": 0}
+]

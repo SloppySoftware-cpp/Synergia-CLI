@@ -1,0 +1,96 @@
+# Synergia CLI — Claude Code usage telemetry stack.
+# Metrics only (no prompts, responses, or logs). All UI ports bind to loopback
+# by default; OTLP ingest binds to loopback (same-host pilot) until an
+# authenticated TLS proxy is placed in front for remote employees.
+name: synergia-telemetry
+
+services:
+  otel-collector:
+    # OpenTelemetry Collector Contrib, pinned via COLLECTOR_VERSION. Built from
+    # collector.Dockerfile, which rehosts the pinned upstream binary on a glibc
+    # base (the upstream minimal image lacks the ELF loader on this host).
+    build:
+      context: .
+      dockerfile: collector.Dockerfile
+      args:
+        COLLECTOR_VERSION: "0.116.0"
+    image: synergia/otel-collector:0.116.0
+    container_name: synergia-otel-collector
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./collector-config.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      # OTLP ingest. Loopback-only until authenticated TLS ingestion exists.
+      - "${OTLP_BIND_ADDR:-127.0.0.1}:4317:4317"   # gRPC
+      - "${OTLP_BIND_ADDR:-127.0.0.1}:4318:4318"   # HTTP
+    expose:
+      - "9464"    # Prometheus scrape endpoint (internal network only)
+      - "13133"   # health_check extension (internal)
+    networks: [telemetry]
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:13133/"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    container_name: synergia-prometheus
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=90d"
+      - "--web.enable-lifecycle"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
+    networks: [telemetry]
+    depends_on:
+      - otel-collector
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9090/-/healthy"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: synergia-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_SERVER_ROOT_URL: "http://localhost:${GRAFANA_PORT:-5190}"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${GRAFANA_PORT:-5190}:3000"
+    networks: [telemetry]
+    depends_on:
+      - prometheus
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+networks:
+  telemetry:
+    driver: bridge
+
+volumes:
+  prometheus-data:
+  grafana-data:

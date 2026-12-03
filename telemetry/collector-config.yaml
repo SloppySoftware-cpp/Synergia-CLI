@@ -1,0 +1,74 @@
+# Synergia CLI — OpenTelemetry Collector config.
+# Receives OTLP metrics from Claude Code, scrubs PII, and exposes them for
+# Prometheus to scrape. Metrics only; no logs/traces pipeline is enabled, so
+# prompts, responses, and tool content are never received or stored.
+#
+# TEMPORALITY: the Prometheus exporter requires CUMULATIVE temporality.
+# Claude Code defaults to delta, so clients MUST set
+#   OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative
+# (the Synergia setup scripts and managed-settings template do this). If you
+# must accept delta clients, add the contrib `deltatocumulative` processor to
+# the pipeline below (see README).
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 5s
+    limit_percentage: 80
+    spike_limit_percentage: 25
+
+  # Drop the one PII attribute Claude Code emits with no client-side switch.
+  # user.id (anonymous), user.account_uuid, organization.id are retained as the
+  # approved stable identifiers for user-level reporting.
+  transform/scrub-pii:
+    error_mode: ignore
+    metric_statements:
+      - context: resource
+        statements:
+          - delete_key(attributes, "user.email")
+      - context: datapoint
+        statements:
+          - delete_key(attributes, "user.email")
+
+  batch:
+    timeout: 10s
+    send_batch_size: 1024
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:9464
+    # Keep metric names predictable: claude_code.token.usage -> claude_code_token_usage
+    # (no unit or _total suffix). Backend queries and dashboards rely on this.
+    add_metric_suffixes: false
+    resource_to_telemetry_conversion:
+      enabled: true
+    enable_open_metrics: false
+    # Keep idle users' series exposed for a week so "current" panels still show
+    # them. The backend additionally uses last_over_time() over the retention
+    # window, so totals survive even after a series expires here.
+    metric_expiration: 168h
+  # Low-noise stdout for troubleshooting; does not store payloads.
+  debug:
+    verbosity: basic
+
+service:
+  extensions: [health_check]
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/scrub-pii, batch]
+      exporters: [prometheus, debug]
+  telemetry:
+    logs:
+      level: info
