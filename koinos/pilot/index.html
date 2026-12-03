@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Synergia CLI | Usage pilot</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1220;--panel:#111c2c;--line:#26354a;--muted:#a5b6ca;--accent:#76d9b7;--text:#eff5fc}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,sans-serif}main{max-width:1080px;margin:auto;padding:32px 24px 60px}header{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line);padding-bottom:18px}.brand{font-weight:750;letter-spacing:.13em;font-size:19px}.muted,small{color:var(--muted)}h1{font-size:clamp(27px,4vw,43px);line-height:1.14;margin:34px 0 10px}h2{font-size:19px;margin:0 0 16px}p{margin:8px 0 16px}.chip{font-size:12px;border:1px solid var(--line);padding:6px 10px;border-radius:20px;color:var(--accent)}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:24px 0}.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:24px;min-width:0}.metric{font-size:40px;font-weight:650;font-variant-numeric:tabular-nums;margin:8px 0}.bar{background:#26354a;height:9px;overflow:hidden;border-radius:10px;margin:14px 0}.fill{height:100%;background:var(--accent);width:0%;transition:width .2s}.formgrid{display:grid;grid-template-columns:1fr 1fr;gap:14px}label{display:block;color:var(--muted);font-size:13px}input,select,button{font:inherit}input:not([type=checkbox]),select{width:100%;margin:5px 0 0;color:var(--text);background:#0d1726;border:1px solid var(--line);padding:10px;border-radius:7px}input[type=file]{max-width:100%}.actions{display:flex;flex-wrap:wrap;gap:10px;margin:16px 0 0}button{background:var(--accent);color:#082118;font-weight:650;border:0;border-radius:7px;padding:10px 15px;cursor:pointer}button.secondary{background:transparent;color:var(--text);border:1px solid var(--line)}button:disabled{opacity:.45;cursor:not-allowed}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.notice{border-left:3px solid #e5b76d;padding:10px 14px;background:#241f1a;color:#f2d9ac;border-radius:4px}.status{min-height:25px;color:var(--accent);overflow-wrap:anywhere}.split{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}.consent{margin-top:16px}.consent input{margin-right:8px}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:14px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:600}td.n,th.n{text-align:right}.scroll{overflow-x:auto}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1726;padding:14px;border-radius:8px;font-size:13px}footer{font-size:13px;color:var(--muted);margin-top:24px}a{color:var(--accent)}@media(max-width:680px){.grid,.formgrid{grid-template-columns:1fr}.panel{padding:18px}main{padding:20px 15px}.brand{font-size:15px}}
+</style>
+</head>
+<body><main>
+<header><div><div class="brand">SYNERGIA CLI</div><small>Resource intelligence / Pilot 01</small></div><span class="chip" id="mode">Awaiting data</span></header>
+<h1>Claude utilization dashboard</h1><p class="muted">Measure subscription usage from an authorized Claude Code session. A low reading is not a reservation, transfer of entitlement, or proof that the account owner is idle.</p>
+<div class="split"><span id="identity">No pilot configured</span><span class="muted" id="observed">No observation</span></div>
+<section class="grid" aria-label="Usage metrics">
+<article class="panel"><h2>5-hour window</h2><div class="metric" id="fiveValue">—</div><div class="bar"><div class="fill" id="fiveBar"></div></div><small id="fiveReset">Reset time unknown</small></article>
+<article class="panel"><h2>Weekly window</h2><div class="metric" id="weekValue">—</div><div class="bar"><div class="fill" id="weekBar"></div></div><small id="weekReset">Reset time unknown</small></article>
+</section>
+<div class="notice" id="reason" hidden></div>
+<section class="panel" style="margin:16px 0"><div class="split"><h2>Per-user activity (official analytics API)</h2><label style="min-width:170px">UTC date<input type="date" id="day"></label></div>
+<p class="muted" id="anStatus">Checking server configuration…</p>
+<div class="scroll"><table hidden id="anTable"><thead><tr><th>User</th><th class="n">Sessions</th><th class="n" id="c2">—</th><th class="n" id="c3">—</th><th class="n" id="c4">—</th></tr></thead><tbody id="anBody"></tbody></table></div>
+<small>Historical activity, sorted lowest first. Low activity is not available quota and is not a reason to reassign anyone's seat.</small></section>
+<section class="panel"><h2>Configure manager's pilot</h2><p class="muted">Enter non-secret metadata only. These fields and imported files stay in this browser tab and are not submitted or stored.</p>
+<form id="pilot"><div class="formgrid">
+<label>Display label<input id="label" maxlength="70" placeholder="Manager pilot" autocomplete="off"></label>
+<label>Claude plan<select id="plan"><option value="">Select plan</option><option>Pro</option><option>Max</option><option>Ultra</option><option>Team</option><option>Enterprise</option><option>Console API</option><option>Unknown</option></select></label>
+<label>Claude Code version<input id="version" maxlength="50" placeholder="Output of claude --version" autocomplete="off"></label>
+<label>Execution environment<select id="environment"><option>Linux server</option><option>Windows / WSL</option><option>macOS</option><option>Other</option></select></label>
+</div><label class="consent"><input type="checkbox" id="consent">The account owner has approved this usage-only pilot.</label>
+<label style="margin-top:14px">Import sanitized quota-snapshot.json<input id="file" type="file" accept=".json,application/json"></label>
+<div class="actions"><button type="submit">Apply snapshot</button><button type="button" class="secondary" id="refresh">Read server snapshot</button><button type="button" class="secondary" id="demo">Load demo</button><button type="button" class="secondary" id="clear">Clear</button></div>
+</form><p class="status" id="status" role="status">Waiting for an approved snapshot.</p>
+<div class="notice">Never enter an SSH password, Claude password, API key, OAuth token or full Claude settings file. Only the sanitized output of quota_probe.py is accepted.</div>
+</section>
+<section class="panel" style="margin-top:16px"><h2>Collector setup</h2><p>On the machine where the account owner runs Claude Code, run:</p><pre>python3 koinos/quota_probe.py --self-test
+claude --version
+realpath koinos/quota_probe.py</pre><p class="muted">With the owner's approval, add the collector as a statusLine command for a test session; preserve existing settings. Start Claude normally, send one ordinary prompt, and compare the two readings with /usage.</p><pre>python3 koinos/quota_probe.py --show
+# Snapshot: ~/.synergia/quota-snapshot.json</pre><p class="muted">The snapshot records a local observation, not a guaranteed fresh provider reading. Data older than five minutes or past its reset time is marked unknown. Server mode refreshes every 30 seconds.</p></section>
+<footer>Read-only pilot · No account sharing · No secrets collected · <a href="https://code.claude.com/docs/en/statusline" rel="noreferrer" target="_blank">Official status-line documentation</a></footer>
+</main><script>
+"use strict";
+const $=id=>document.getElementById(id);
+let snapshot=null,source="none",timer=null,generation=0;
+const privateOrigin=location.protocol==="https:"||["127.0.0.1","localhost"].includes(location.hostname);
+const finite=n=>typeof n==="number"&&Number.isFinite(n);
+function validate(data){
+ if(!data||typeof data!=="object"||data.source!=="claude_code_statusline"||!finite(data.observed_at)||!data.windows||typeof data.windows!=="object")throw Error("Invalid sanitized snapshot.");
+ const windows={};
+ for(const key of ["five_hour","seven_day"]){
+  const w=data.windows[key];
+  if(w==null){windows[key]=null;continue;}
+  if(!finite(w.used_percentage)||w.used_percentage<0||w.used_percentage>100||!finite(w.resets_at))throw Error("Invalid usage or reset value.");
+  windows[key]={used_percentage:w.used_percentage,resets_at:w.resets_at};
+ }
+ return {observed_at:data.observed_at,source:data.source,windows};
+}
+let render=function(){
+ const now=Date.now()/1000;
+ const age=snapshot?now-snapshot.observed_at:Infinity;
+ const fresh=age>=-5&&age<=300;
+ $("mode").textContent=source==="demo"?"DEMO / synthetic":snapshot?(fresh?"Recent observation":"Stale / unknown"):"Awaiting data";
+ $("identity").textContent=source==="demo"?"Example account":[$("label").value.trim()||"Manager pilot",$("plan").value,$("version").value.trim(),$("environment").value].filter(Boolean).join(" · ");
+ $("observed").textContent=snapshot?"Observed "+new Date(snapshot.observed_at*1000).toLocaleString()+(fresh?"":" · stale"):"No observation";
+ for(const [key,prefix] of [["five_hour","five"],["seven_day","week"]]){
+  const w=fresh&&snapshot?snapshot.windows[key]:null;
+  const valid=w&&w.resets_at>now;
+  $(prefix+"Value").textContent=valid?Number(w.used_percentage.toFixed(1))+"% used":"—";
+  $(prefix+"Bar").style.width=valid?w.used_percentage+"%":"0%";
+  $(prefix+"Reset").textContent=valid?"Resets "+new Date(w.resets_at*1000).toLocaleString():"Unknown / missing / expired";
+ }
+}
+function stop(){generation++;if(timer!==null)clearInterval(timer);timer=null;}
+async function readServer(){
+ if(!privateOrigin)return;
+ const requestGeneration=generation;
+ if(!$("consent").checked){stop();source="none";snapshot=null;render();$("status").textContent="Owner approval is required.";return;}
+ try{
+  const r=await fetch("/api/snapshot",{cache:"no-store",credentials:"same-origin"});
+  if(!r.ok)throw Error("No server snapshot available.");
+  const incoming=validate(await r.json());
+  if(requestGeneration!==generation||!$("consent").checked)return;
+  snapshot=incoming;source="server";
+  $("status").textContent="Server snapshot received. This is usage observation only.";
+ }catch(e){if(requestGeneration!==generation)return;snapshot=null;source="none";$("status").textContent="Server snapshot unavailable. Import a sanitized snapshot instead.";}
+ render();
+}
+$("pilot").addEventListener("submit",async e=>{
+ e.preventDefault();stop();
+ if(!privateOrigin){$("status").textContent="LAN HTTP is preview only. Use the SSH tunnel for real data.";return;}
+ const requestGeneration=generation;
+ if(!$("consent").checked){$("status").textContent="Owner approval is required.";return;}
+ const f=$("file").files[0];
+ if(!f||f.size>16384){$("status").textContent="Choose a sanitized JSON file up to 16 KB.";return;}
+ try{const incoming=validate(JSON.parse(await f.text()));if(requestGeneration!==generation||!$("consent").checked)return;snapshot=incoming;source="file";$("status").textContent="Snapshot loaded locally. No file was uploaded.";render();}
+ catch(e){if(requestGeneration!==generation)return;snapshot=null;source="none";render();$("status").textContent="Invalid snapshot. Use the collector's sanitized output.";}
+});
+$("refresh").addEventListener("click",()=>{stop();if(!$("consent").checked){$("status").textContent="Owner approval is required.";return;}readServer();timer=setInterval(readServer,30000);});
+$("demo").addEventListener("click",()=>{stop();const now=Math.floor(Date.now()/1000);snapshot={source:"claude_code_statusline",observed_at:now,windows:{five_hour:{used_percentage:22,resets_at:now+7200},seven_day:{used_percentage:43,resets_at:now+172800}}};source="demo";$("status").textContent="Synthetic example only. No real account queried.";render();});
+$("clear").addEventListener("click",()=>{stop();snapshot=null;source="none";$("pilot").reset();$("status").textContent="Pilot cleared.";render();});
+$("consent").addEventListener("change",()=>{if(!$("consent").checked&&source!=="demo"){stop();snapshot=null;source="none";render();}});
+if(!privateOrigin){for(const el of $("pilot").querySelectorAll("input,select,button[type=submit],#refresh"))el.disabled=true;$("status").textContent="LAN HTTP preview only. Open the private SSH tunnel for account data.";}
+let serverStatus=null;
+async function loadAnalytics(){
+ if(!serverStatus||!serverStatus.analytics)return;
+ const t=$("anTable"),b=$("anBody");$("anStatus").textContent="Loading "+$("day").value+"…";
+ try{
+  const r=await fetch("/api/analytics?date="+encodeURIComponent($("day").value),{cache:"no-store"});
+  const d=await r.json();if(!r.ok)throw Error(d.error+(d.upstream_status?" (HTTP "+d.upstream_status+")":""));
+  const ent=serverStatus.analytics==="enterprise";
+  const cols=ent?[["commits","Commits"],["pull_requests","PRs"],["lines_added","Lines added"]]:[["input_tokens","Input tokens"],["output_tokens","Output tokens"],["estimated_cost_usd","Est. cost (USD, excl. tax)"]];
+  cols.forEach((c,i)=>$("c"+(i+2)).textContent=c[1]);
+  b.replaceChildren(...d.rows.map(row=>{const tr=document.createElement("tr");for(const [k,cls] of [["actor",""],["sessions","n"],...cols.map(c=>[c[0],"n"])]){const td=document.createElement("td");td.className=cls;const v=row[k];td.textContent=typeof v==="number"?v.toLocaleString():String(v??"—");tr.append(td);}return tr;}));
+  t.hidden=!d.rows.length;$("anStatus").textContent=d.source+" · "+d.date_utc+" · "+d.rows.length+" users"+(d.rows.length?"":" (no activity reported)");
+ }catch(e){t.hidden=true;$("anStatus").textContent="Analytics unavailable: "+e.message;}
+}
+async function loadStatus(){
+ const d=new Date(Date.now()-2*864e5);$("day").value=d.toISOString().slice(0,10);
+ try{const r=await fetch("/api/status",{cache:"no-store"});serverStatus=await r.json();}catch(e){serverStatus=null;}
+ if(!serverStatus||!serverStatus.live){$("anStatus").textContent="LAN preview: per-user data is shown only over the private SSH tunnel.";return;}
+ if(!serverStatus.analytics){$("anStatus").textContent="No analytics key configured on the server. Needs an Enterprise Analytics API key (read:analytics) or a Console Admin API key. Not available on the Team plan.";return;}
+ loadAnalytics();
+}
+$("day").addEventListener("change",loadAnalytics);
+const _render=render;render=function(){_render();
+ const r=$("reason"),w=snapshot&&snapshot.windows;
+ r.hidden=!(w&&!w.five_hour&&!w.seven_day&&source!=="demo");
+ r.textContent="Claude Code did not report rate limits for this session. It reports 5-hour and weekly usage only for Pro, Max and Ultra plans; Team and Enterprise seats are not covered, and no API exposes their remaining quota.";};
+loadStatus();setInterval(render,10000);render();
+</script></body></html>

@@ -1,0 +1,12 @@
+[Unit]
+Description=Synergia CLI dashboard (LAN preview, no account data)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/Synergia-CLI
+ExecStart=/usr/bin/python3 koinos/pilot/serve.py --bind 192.168.70.32 --port 5176
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
