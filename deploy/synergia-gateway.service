@@ -1,5 +1,5 @@
 [Unit]
-Description=Synergia ingestion gateway (enrollment, quota, OTel; loopback pilot, reach via SSH tunnel)
+Description=Synergia ingestion gateway (enrollment, quota, OTel; HTTPS for office network, HTTP on loopback)
 After=network-online.target docker.service
 
 [Service]
@@ -7,11 +7,17 @@ WorkingDirectory=%h/Synergia-CLI/backend
 EnvironmentFile=-%h/.config/synergia/synergia.env
 EnvironmentFile=-%h/.config/synergia/backend.env
 # Bind settings live here, never in the shared env file (other services read it).
+# Loopback HTTP: local agents, API health checks, SSH-tunnel pilot users.
 Environment=SYNERGIA_GATEWAY_HOST=127.0.0.1
 Environment=SYNERGIA_GATEWAY_PORT=8787
-# For approved TLS (production LAN exposure), set both and change the host:
-# Environment=SYNERGIA_GATEWAY_TLS_CERT=%h/.config/synergia/tls/gateway.crt
-# Environment=SYNERGIA_GATEWAY_TLS_KEY=%h/.config/synergia/tls/gateway.key
+# HTTPS for employee machines on the office network (no SSH needed).
+# Certificate: deploy/tls/make-gateway-cert.sh (pinned pilot) or an IT-approved one.
+Environment=SYNERGIA_GATEWAY_TLS_HOST=192.168.70.32
+Environment=SYNERGIA_GATEWAY_TLS_PORT=8443
+Environment=SYNERGIA_GATEWAY_TLS_CERT=%h/.config/synergia/tls/gateway.pem
+Environment=SYNERGIA_GATEWAY_TLS_KEY=%h/.config/synergia/tls/gateway.key
+# Approved source networks (loopback is always allowed). Keep in step with the firewall rule.
+Environment=SYNERGIA_GATEWAY_ALLOWED_CIDRS=192.168.70.0/24
 Environment=SYNERGIA_ALERTS=0
 ExecStart=%h/Synergia-CLI/deploy/run-gateway.sh
 Restart=on-failure

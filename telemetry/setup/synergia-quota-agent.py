@@ -53,7 +53,7 @@ import urllib.error
 import urllib.request
 
 SCHEMA = 1
-AGENT_VERSION = "2.0.0"
+AGENT_VERSION = "2.1.0"
 DISCLOSURE_VERSION = "2026-12-04"
 _KIND = re.compile(r"^[a-z0-9_.:-]{1,40}$")
 # Force telemetry off for the probe so it never inflates OTel session counts.
@@ -334,9 +334,14 @@ def cmd_enroll(args, paths):
     server = _check_server(args.server)
     token = os.environ.get("SYNERGIA_ENROLL_TOKEN", "").strip()
     cfg = load_config(paths)
-    if not token and cfg.get("server") and load_credential(paths):
-        code, st = http("GET", cfg["server"] + "/ingest/v1/status", token=load_credential(paths),
-                        ca_file=cfg.get("ca_file"))
+    if cfg.get("server") and load_credential(paths):
+        # Already enrolled with a working credential (e.g. the setup file was run twice):
+        # keep it, whatever token was supplied. A revoked credential falls through to enrollment.
+        try:
+            code, st = http("GET", cfg["server"] + "/ingest/v1/status", token=load_credential(paths),
+                            ca_file=cfg.get("ca_file"))
+        except AgentError:
+            code, st = 0, {}
         if code == 200:
             print(f"Already enrolled as {st.get('full_name')} (status {st.get('status')}); nothing to do.")
             return 0
@@ -369,8 +374,14 @@ def cmd_enroll(args, paths):
     if code != 200:
         raise AgentError(f"Enrollment refused (HTTP {code}): {resp.get('detail')}")
     _atomic_write(paths.credential, resp["credential"], private=True)
+    ca_file = None
+    if args.ca_file:
+        # Keep the pinned server certificate with the agent, independent of the installer's temp files.
+        ca_file = os.path.join(paths.base, "server-trust.pem")
+        with open(args.ca_file, encoding="ascii") as f:
+            _atomic_write(ca_file, f.read())
     cfg.update({
-        "server": server, "ca_file": args.ca_file or None,
+        "server": server, "ca_file": ca_file,
         "employee_id": resp["employee"]["id"], "full_name": resp["employee"]["full_name"],
         "email": resp["employee"]["email"], "enrolled_at": int(time.time()),
         "credential_expires_at": resp["credential_expires_at"],
@@ -442,7 +453,30 @@ def _managed_settings(cfg):
         "OTEL_LOG_USER_PROMPTS": "0",
         "OTEL_LOG_TOOL_DETAILS": "0",
     }
+    if cfg.get("ca_file") and cfg.get("claude_ca_bundle"):
+        # Claude Code trusts the pinned Synergia certificate in addition to its normal roots
+        # (verified with Claude Code 2.1.x; OTEL_EXPORTER_OTLP_CERTIFICATE is not honoured).
+        env["NODE_EXTRA_CA_CERTS"] = cfg["claude_ca_bundle"]
     return env, helper
+
+
+def _build_claude_ca_bundle(paths, cfg, settings_env):
+    """Pinned server certificate plus any CA file the user already gave Claude Code or Node."""
+    bundle = os.path.join(paths.base, "claude-extra-ca.pem")
+    parts = []
+    with open(cfg["ca_file"], encoding="ascii") as f:
+        parts.append(f.read().strip())
+    for existing in (settings_env.get("NODE_EXTRA_CA_CERTS"), os.environ.get("NODE_EXTRA_CA_CERTS")):
+        if existing and os.path.abspath(existing) != os.path.abspath(bundle) and os.path.isfile(existing):
+            try:
+                with open(existing, encoding="utf-8", errors="replace") as f:
+                    text = f.read().strip()
+                if text and text not in parts:
+                    parts.append(text)
+            except OSError:
+                pass
+    _atomic_write(bundle, "\n".join(parts) + "\n")
+    return bundle
 
 
 def _read_settings(path):
@@ -462,13 +496,15 @@ def _read_settings(path):
 def cmd_configure_otel(args, paths):
     cfg, _ = _require_enrolled(paths)
     settings = _read_settings(paths.settings)
-    env_want, helper = _managed_settings(cfg)
     env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
+    if cfg.get("ca_file"):
+        cfg["claude_ca_bundle"] = _build_claude_ca_bundle(paths, cfg, env)
+    env_want, helper = _managed_settings(cfg)
     prev = cfg.setdefault("otel_previous", {"env": {}, "otelHeadersHelper": None, "recorded": False})
     first = not prev.get("recorded")
     changed = False
     for k, v in env_want.items():
-        if first:
+        if k not in prev["env"]:
             prev["env"][k] = env.get(k)  # None = key was absent
         if env.get(k) != v:
             env[k] = v

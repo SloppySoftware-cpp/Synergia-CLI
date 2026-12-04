@@ -46,23 +46,29 @@ function validate(f) {
 
 function demoPackage(f) {
   const now = Math.floor(Date.now() / 1000);
-  const token = "syn_enr_DEMO-NOT-A-REAL-TOKEN";
-  const server = "http://127.0.0.1:8787";
   return {
-    token, token_expires_at: now + 86400, server, network_mode: "ssh_tunnel_pilot", recommended_os: f.os,
-    tunnel_command: "ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 YOUR_SSH_USER@192.168.70.32",
-    commands: {
-      linux: `curl -fsSL ${server}/ingest/v1/install.sh -o synergia-install.sh && SYNERGIA_ENROLL_TOKEN='${token}' bash synergia-install.sh install --server ${server}`,
-      macos: `curl -fsSL ${server}/ingest/v1/install.sh -o synergia-install.sh && SYNERGIA_ENROLL_TOKEN='${token}' bash synergia-install.sh install --server ${server}`,
-      windows: `iwr ${server}/ingest/v1/install.ps1 -OutFile synergia-install.ps1; $env:SYNERGIA_ENROLL_TOKEN='${token}'; powershell -NoProfile -ExecutionPolicy Bypass -File .\\synergia-install.ps1 install -Server ${server}`,
+    token: "syn_enr_DEMO-NOT-A-REAL-TOKEN", token_expires_at: now + 86400, server: "https://192.168.70.32:8443",
+    network_mode: "https_gateway", recommended_os: f.os, tunnel_command: null,
+    server_certificate_sha256: "0000000000000000demo",
+    setup_files: { windows: "Synergia-Setup.cmd", macos: "synergia-setup.sh", linux: "synergia-setup.sh" },
+    commands: { windows: "Double-click Synergia-Setup.cmd in your Downloads folder",
+      macos: "bash ~/Downloads/synergia-setup.sh", linux: "bash ~/Downloads/synergia-setup.sh" },
+    instructions: {
+      windows: [
+        "Be on the office network. Open Claude Code once and make sure you are signed in with your own work account.",
+        "Save the file Synergia-Setup.cmd you received to your Downloads folder.",
+        "Double-click it. If Windows asks whether to run it, check the name and choose Run (or More info, then Run anyway).",
+        "Read what is collected, then type YES and press Enter.",
+        "Wait for 'Setup finished', press any key to close, then restart Claude Code.",
+      ],
+      ...Object.fromEntries(["macos", "linux"].map((os) => [os, [
+        "Be on the office network. Sign in to Claude Code with your own work account.",
+        "Save the file synergia-setup.sh you received to your Downloads folder.",
+        "Open Terminal and run: bash ~/Downloads/synergia-setup.sh",
+        "Read what is collected, then type YES and press Enter.",
+        "Wait for 'Installation complete', then restart any open Claude Code sessions.",
+      ]])),
     },
-    instructions: Object.fromEntries(["windows", "macos", "linux"].map((os) => [os, [
-      "Pilot network path: open the SSH tunnel and keep it open while installing.",
-      "Sign in to Claude Code with your own work account.",
-      "Run the installation command below as yourself (not administrator).",
-      "Read the monitoring disclosure and type YES to authorize collection.",
-      "Wait for 'Installation complete', then restart open Claude Code sessions.",
-    ]])),
   };
 }
 

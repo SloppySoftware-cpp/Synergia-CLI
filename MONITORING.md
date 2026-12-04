@@ -107,7 +107,7 @@ pilot reads the same file and would take port 8000 from the API.
 
 ## Organization-wide enrollment (Phase 3)
 
-Each employee enrolls their own computer with a single-use invitation. Nothing on an employee
+Each employee enrolls their own computer with a single-use invitation, delivered as one setup file. Nothing on an employee
 machine holds an admin or viewer key, and nothing an employee machine sends is trusted as proof of
 identity: the per-employee credential decides who a report belongs to, and the email, organization
 and account UUID inside it are only compared against the enrollment.
@@ -115,7 +115,7 @@ and account UUID inside it are only compared against the enrollment.
 ```
 Employee computer                                   Synergia server (192.168.70.32)
   Claude Code --OTLP/JSON + Bearer syn_rep_-->  ┐
-  synergia agent --quota report + Bearer----->  ├─ Ingestion gateway  127.0.0.1:8787 (TLS when exposed)
+  synergia agent --quota report + Bearer----->  ├─ Ingestion gateway  https://192.168.70.32:8443 (+ http://127.0.0.1:8787)
   installer --enroll (single-use syn_enr_)--->  ┘     | verify identity, strip email
                                                       ├─> OTel Collector 127.0.0.1:4318 -> Prometheus
                                                       └─> PostgreSQL 127.0.0.1:5433 <- Synergia API 127.0.0.1:8000
@@ -124,12 +124,12 @@ Employee computer                                   Synergia server (192.168.70.
 
 | Component | Unit / container | Bind |
 |---|---|---|
-| Ingestion gateway (`backend/app/gateway.py`) | `synergia-gateway.service` | 127.0.0.1:8787 |
+| Ingestion gateway (`backend/app/gateway.py`) | `synergia-gateway.service` | 192.168.70.32:8443 (HTTPS), 127.0.0.1:8787 |
 | Synergia API (admin, reads, alerts) | `synergia-api.service` | 127.0.0.1:8000 |
 | PostgreSQL 16 | `synergia-postgres` (`deploy/postgres/`) | 127.0.0.1:5433 |
 | Collector, Prometheus, Grafana | `telemetry/` compose | loopback (unchanged) |
 
-Only the gateway is meant for employee machines. Its routes are enroll, quota, metrics, status,
+Only the gateway is meant for employee machines (HTTPS on the office network, see Network path). Its routes are enroll, quota, metrics, status,
 rotate, deactivate and the installer downloads; it serves no reads, docs or admin routes.
 Prometheus, Grafana administration, the API and PostgreSQL stay private.
 
@@ -157,7 +157,8 @@ SYNERGIA_DATABASE_URL=postgresql://synergia:...@127.0.0.1:5433/synergia
 SYNERGIA_SECRET_PEPPER=...            # long random; changing it invalidates every credential
 SYNERGIA_ORG_ID=...                   # Claude organization UUID; enrollment from other orgs is refused
 SYNERGIA_ALLOWED_EMAIL_DOMAINS=...    # optional
-SYNERGIA_PUBLIC_INGEST_URL=http://127.0.0.1:8787   # the URL employees use (https://... in production)
+SYNERGIA_PUBLIC_INGEST_URL=https://192.168.70.32:8443   # the URL employees' setup files use
+SYNERGIA_INGEST_TRUST_FILE=/home/.../.config/synergia/tls/gateway.pem   # pinned cert; empty if machines trust the CA
 SYNERGIA_GATEWAY_INTERNAL_URL=http://127.0.0.1:8787
 SYNERGIA_COLLECTOR_OTLP_URL=http://127.0.0.1:4318
 SYNERGIA_QUOTA_RETENTION_DAYS=90
@@ -178,30 +179,63 @@ systemctl --user restart synergia-api
 
 ### Network path
 
-**Pilot (current): SSH tunnel.** No approved TLS certificate or DNS name exists yet, so the
-gateway stays on loopback and each employee forwards it over SSH with their own account:
+**Current: HTTPS on the office network (no SSH for employees).** The gateway runs two listeners
+in one process (`deploy/synergia-gateway.service`):
 
-```bash
-ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 SSH_USER@192.168.70.32
-```
+| Listener | Purpose |
+|---|---|
+| `https://192.168.70.32:8443` | Employee machines. TLS, approved source networks only (`SYNERGIA_GATEWAY_ALLOWED_CIDRS=192.168.70.0/24`; others get 403). |
+| `http://127.0.0.1:8787` | Loopback only: API health checks, agents on this server, SSH-tunnel fallback. |
 
-For employees without a shell account, create a restricted tunnel-only user
-(`PermitOpen 127.0.0.1:8787`, `ForceCommand /bin/false`, `AllowTcpForwarding local`); this needs
-server-admin approval. No ingestion port is opened on the LAN and the firewall is not changed.
+Only enroll, quota, metrics, status, rotate, deactivate and installer downloads are served; the
+admin API (8000), PostgreSQL (5433), Prometheus (9090), Grafana (5190) and the collector (4318)
+stay on 127.0.0.1. Bearer credentials are required on every data route, and the source-network
+check is an extra layer on top of the firewall, not a replacement for it.
 
-**Production: TLS.** With a certificate from the approved internal CA, uncomment in
-`synergia-gateway.service`:
+**Certificate (pilot): pinned, self-signed, `CA:FALSE`.** No internal CA, DNS name or approved
+certificate exists yet, so `deploy/tls/make-gateway-cert.sh --ip 192.168.70.32` creates
+`~/.config/synergia/tls/gateway.pem` / `gateway.key` (825 days). Every setup file embeds that
+certificate as a pin:
 
-```
-Environment=SYNERGIA_GATEWAY_HOST=0.0.0.0
-Environment=SYNERGIA_GATEWAY_TLS_CERT=/etc/synergia/tls/gateway.crt
-Environment=SYNERGIA_GATEWAY_TLS_KEY=/etc/synergia/tls/gateway.key
-```
+- The agent's HTTPS calls trust only that certificate (Python `cafile`, system roots not used).
+- Claude Code trusts it through `NODE_EXTRA_CA_CERTS` in `~/.claude/settings.json` (verified on
+  Claude Code 2.1.x; `OTEL_EXPORTER_OTLP_CERTIFICATE` is not honoured). Any CA file the employee
+  already had there or in the environment is kept in the bundle and restored on uninstall.
+- `CA:FALSE` means the certificate cannot sign other certificates, so trusting it lets nothing
+  but the gateway be impersonated. A name-constrained private CA was tested and rejected:
+  Claude Code's runtime refuses CAs with name constraints.
+- Verification is never disabled. A different certificate on the same address is refused, and
+  the enrollment token is not consumed (tested).
 
-set `SYNERGIA_PUBLIC_INGEST_URL=https://synergia-ingest.<internal-domain>:8787`, add a DNS record
-and a firewall rule allowing 8787/tcp from employee subnets only. The gateway refuses a non-loopback
-bind without TLS. Employees with a private CA pass `--ca-file` / `-CaFile` to the installer.
-Alternatively terminate TLS in an existing reverse proxy and keep the gateway on loopback.
+Settings in `backend.env`: `SYNERGIA_PUBLIC_INGEST_URL=https://192.168.70.32:8443` and
+`SYNERGIA_INGEST_TRUST_FILE=~/.config/synergia/tls/gateway.pem` (the public certificate).
+
+**Approvals still needed** (no root access was used or requested):
+
+1. **Firewall.** ufw is active with default `DROP`; 8443 is not open. IT runs:
+   `sudo ufw allow from 192.168.70.0/24 to any port 8443 proto tcp comment 'Synergia ingestion'`.
+   Add other employee subnets (e.g. Wi-Fi) to both the rule and `SYNERGIA_GATEWAY_ALLOWED_CIDRS`.
+2. **Fixed address.** 192.168.70.32 is a DHCP lease (`dynamic`). Reserve it on the DHCP server
+   (router 192.168.70.1); the pinned certificate and every setup file depend on it.
+3. **Approved certificate and DNS (production).** Preferred: a DNS name such as
+   `synergia-ingest.<internal-domain>` with a certificate employees' machines already trust (IT's
+   internal CA deployed by Group Policy/Intune, or a public CA certificate for an INGSOL domain via
+   DNS-01). Then: install it as `gateway.pem`/`gateway.key`, set the new URL, and leave
+   `SYNERGIA_INGEST_TRUST_FILE` empty (installers then use the system trust store). Existing
+   employees run **Repair** from a new setup file; old pins stop working when the certificate
+   changes.
+4. **Windows script policy.** The setup is an unsigned `.cmd` that starts PowerShell with
+   `-ExecutionPolicy Bypass`. A Group Policy execution policy, AppLocker or WDAC can still block
+   it, and Outlook blocks `.cmd` attachments; distribute via Teams, OneDrive or a share. Code
+   signing with an INGSOL certificate is the production fix.
+
+**Fallback: SSH tunnel.** Still available for technical users off the office network:
+`ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 SSH_USER@192.168.70.32`, then run the setup file with
+`--server http://127.0.0.1:8787`.
+
+**Renewing the pilot certificate.** `make-gateway-cert.sh --ip 192.168.70.32 --force`, restart
+`synergia-gateway`, then send every enrolled employee a new setup file (they run it; it repairs in
+place). Calendar the expiry (`openssl x509 -enddate -noout -in ~/.config/synergia/tls/gateway.pem`).
 
 ### Alerts
 
@@ -226,11 +260,16 @@ that one employee's unused quota can be used by another.
 
 ### Verification status
 
-- Automated: `backend/test_api.py` (34), `backend/test_enrollment.py` (93, SQLite and PostgreSQL),
-  `telemetry/setup/tests/test_installer_e2e.py` (26, synthetic Claude CLI, two synthetic employees).
-- Not yet verified: a real employee enrollment through the gateway, a second real account,
-  `install.ps1` on real Windows (parse-checked only), `install.sh` on real macOS, TLS with the
-  approved CA, and a host reboot.
+- Automated: `backend/test_api.py` (34), `backend/test_enrollment.py` (100, SQLite and PostgreSQL),
+  `telemetry/setup/tests/test_installer_e2e.py` (26, synthetic Claude CLI, two synthetic employees),
+  `telemetry/setup/tests/test_https_setup_e2e.py` (27, one-file setup over pinned HTTPS, MITM refusal,
+  Windows `.cmd` structure).
+- Live: a synthetic employee enrolled through `https://192.168.70.32:8443` with the production
+  database (register, one-file setup, quota report, status, uninstall, purge); real Claude Code
+  accepted the pinned certificate via `NODE_EXTRA_CA_CERTS` in a local probe.
+- Not yet verified: a connection from another office machine (blocked by the firewall until the
+  rule is added), a real employee enrollment, a second real account, `Synergia-Setup.cmd` on real
+  Windows (PowerShell parse-checked only), `install.sh` on real macOS, and a host reboot.
 
 ## Go / no-go
 

@@ -42,9 +42,15 @@ subscription quota, and reports missing telemetry as `null` (Unknown), never 0.
 | POST | `/api/alerts/test` | admin | Send a test notification (no employee data) |
 | GET | `/api/audit` | admin | Audit log |
 
-### Ingestion gateway (`app/gateway.py`, port 8787)
+### Ingestion gateway (`app/gateway.py`: HTTPS 192.168.70.32:8443, HTTP 127.0.0.1:8787)
 
 The only service meant for employee machines. Serves nothing else (no docs, no reads).
+Listeners: `SYNERGIA_GATEWAY_HOST/_PORT` (plain HTTP, loopback only) and
+`SYNERGIA_GATEWAY_TLS_HOST/_TLS_PORT` with `_TLS_CERT/_TLS_KEY` (HTTPS). Any non-loopback listener
+requires TLS and `SYNERGIA_GATEWAY_ALLOWED_CIDRS`; requests from other networks get 403.
+`POST /api/onboarding/script` returns one self-contained setup file (`Synergia-Setup.cmd` or
+`synergia-setup.sh`) embedding the agent, the single-use token and, when
+`SYNERGIA_INGEST_TRUST_FILE` is set, the pinned gateway certificate.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
@@ -111,7 +117,8 @@ Bind loopback only; reach it over the SSH tunnel or an authenticated HTTPS proxy
 
 ```bash
 PYTHONPATH=. .venv/bin/python test_api.py          # 34 checks: existing endpoints
-PYTHONPATH=. .venv/bin/python test_enrollment.py   # 93 checks: enrollment, gateway, alerts, migration
+PYTHONPATH=. .venv/bin/python test_enrollment.py   # 100 checks: enrollment, gateway, alerts, migration
 # Against PostgreSQL: SYNERGIA_TEST_DATABASE_URL=postgresql://.../synergia_test
 ../backend/.venv/bin/python ../telemetry/setup/tests/test_installer_e2e.py  # 26 checks, install.sh
+../backend/.venv/bin/python ../telemetry/setup/tests/test_https_setup_e2e.py # 27 checks, one-file HTTPS setup
 ```

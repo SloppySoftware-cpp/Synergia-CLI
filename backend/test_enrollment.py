@@ -91,6 +91,15 @@ def otlp(uuid, email, org=ORG):
                  "dataPoints": [{"attributes": attrs, "asDouble": 1, "timeUnixNano": "1"}]}}]}]}]}
 
 
+def as_client(app, host):
+    """ASGI wrapper: present requests as coming from `host` (TestClient uses 'testclient')."""
+    async def wrapped(scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            scope = dict(scope, client=(host, 50000))
+        await app(scope, receive, send)
+    return wrapped
+
+
 def run():
     ok = 0
 
@@ -100,9 +109,9 @@ def run():
         ok += 1
         print("  ok:", name)
 
-    with TestClient(api_app) as api, TestClient(gw_app) as gw:
+    with TestClient(api_app) as api, TestClient(as_client(gw_app, "127.0.0.1")) as gw:
         api.app.state.prom = FakeProm()
-        gw.app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(collector))
+        gw_app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(collector))
         B = lambda tok: {"Authorization": f"Bearer {tok}"}  # noqa: E731
 
         # ---------------- registration
@@ -336,8 +345,37 @@ def run():
     os.environ["SYNERGIA_GATEWAY_HOST"] = "192.168.70.32"
     check("non-loopback bind without TLS refused", gateway.main() == 2)
     os.environ.pop("SYNERGIA_GATEWAY_HOST")
+    check("TLS listener without certificate refused",
+          _raises(lambda: gateway._listeners({"SYNERGIA_GATEWAY_TLS_HOST": "192.168.70.32"})))
+    cert_dir = tempfile.mkdtemp(prefix="synergia-cert-")
+    open(f"{cert_dir}/c.pem", "w").write("x"); open(f"{cert_dir}/k.pem", "w").write("x")
+    tls_env = {"SYNERGIA_GATEWAY_TLS_HOST": "192.168.70.32", "SYNERGIA_GATEWAY_TLS_CERT": f"{cert_dir}/c.pem",
+               "SYNERGIA_GATEWAY_TLS_KEY": f"{cert_dir}/k.pem"}
+    saved_nets = gateway.ALLOWED_NETS
+    gateway.ALLOWED_NETS = []
+    check("LAN listener refused without approved networks", _raises(lambda: gateway._listeners(tls_env)))
+    gateway.ALLOWED_NETS = gateway._parse_cidrs("192.168.70.0/24")
+    specs = gateway._listeners(tls_env)
+    check("loopback HTTP + LAN HTTPS listeners",
+          [(x["host"], bool(x.get("ssl_certfile"))) for x in specs] == [("127.0.0.1", False), ("192.168.70.32", True)])
+    with TestClient(as_client(gw_app, "192.168.70.41")) as lan, TestClient(as_client(gw_app, "10.9.8.7")) as other, \
+            TestClient(as_client(gw_app, "testclient")) as odd:
+        check("approved office network reaches gateway", lan.get("/healthz").status_code == 200)
+        check("other network refused", other.get("/healthz").status_code == 403)
+        check("non-IP client refused", odd.get("/healthz").status_code == 403)
+        check("admin API not served by gateway (LAN)", lan.get("/api/employees").status_code == 404)
+    gateway.ALLOWED_NETS = saved_nets
+    shutil.rmtree(cert_dir, ignore_errors=True)
 
     print(f"\nAll {ok} checks passed.")
+
+
+def _raises(fn):
+    try:
+        fn()
+    except ValueError:
+        return True
+    return False
 
 
 if __name__ == "__main__":

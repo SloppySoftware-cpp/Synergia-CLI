@@ -28,7 +28,7 @@ Collapsible sidebar with a connection indicator; hash routes (`#/users` and so o
 - **Limits**: actual subscription limits per account with 7-day history and org trend, kept separate
   from OpenTelemetry consumption. Unknown is shown as Unknown, never as zero.
 - **Enrollment**: four-step wizard (employee information; account and monitoring authorization;
-  generate invitation; installation and connection verification with live status polling) and
+  generate invitation and download a one-file setup (`Synergia-Setup.cmd` or `synergia-setup.sh`, no SSH needed); installation and connection verification with live status polling) and
   the enrollment directory. The token is shown once and never stored in the browser.
 - **Resources**: registered compute; **Connect** shows `ssh <alias>` for the user's own SSH identity.
   It never connects anyone to another employee's Claude session.

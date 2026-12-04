@@ -82,7 +82,7 @@ export function OnboardingPackage({ pkg, emp, demo }) {
     setBusy(true);
     try {
       const r = await api.onboardingScript(os, pkg.token);
-      const blob = new Blob([r.script], { type: "text/plain" });
+      const blob = new Blob([r.script], { type: "application/octet-stream" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
       a.download = r.filename;
@@ -106,14 +106,29 @@ export function OnboardingPackage({ pkg, emp, demo }) {
           </li>
         ))}
       </ol>
-      {pilot && <CopyField label="1. SSH tunnel (pilot network path; keep it open)" value={pkg.tunnel_command} />}
-      <CopyField label={`${pilot ? "2. " : ""}Installation command (${os === "windows" ? "PowerShell" : "Terminal"})`}
-        value={pkg.commands?.[os] || ""} multiline secret />
+      {pilot ? (
+        <>
+          <CopyField label="1. SSH tunnel (pilot network path; keep it open)" value={pkg.tunnel_command} />
+          <CopyField label={`2. Installation command (${os === "windows" ? "PowerShell" : "Terminal"})`}
+            value={pkg.commands?.[os] || ""} multiline secret />
+        </>
+      ) : (
+        <p className="text-sm text-muted">
+          No SSH or command line needed: download the setup file below and send it to the employee privately
+          (for example as a Teams or email attachment). It connects to the secure gateway at{" "}
+          <code className="font-mono text-xs">{pkg.server}</code>
+          {pkg.server_certificate_sha256 && <> and trusts only the Synergia server certificate (SHA-256{" "}
+            <code className="font-mono text-xs">{pkg.server_certificate_sha256.slice(0, 16)}…</code>)</>}.
+        </p>
+      )}
       <div className="flex flex-wrap items-center gap-3">
         <Button icon={Download} loading={busy} onClick={download}>
-          Download {os === "windows" ? "synergia-install.ps1" : "synergia-install.sh"}
+          Download {pkg.setup_files?.[os] || (os === "windows" ? "Synergia-Setup.cmd" : "synergia-setup.sh")}
         </Button>
-        <span className="text-xs text-muted">Personalised script with this invitation embedded. Single use.</span>
+        <span className="text-xs text-muted">
+          {os === "windows" ? "One file: the employee double-clicks it." : "One file: the employee runs it with bash."} Contains this
+          single-use invitation.
+        </span>
       </div>
       {err && <p className="text-sm text-crit-ink">{err}</p>}
     </div>

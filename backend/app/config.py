@@ -64,6 +64,10 @@ class Settings:
         # SSH-tunnel pilot this is the client-side end of the tunnel.
         self.public_ingest_url = os.environ.get(
             "SYNERGIA_PUBLIC_INGEST_URL", "http://127.0.0.1:8787").rstrip("/")
+        # Public certificate employees' installers pin for public_ingest_url (pilot
+        # self-signed gateway certificate). Empty when the certificate is issued by a CA
+        # that employee machines already trust.
+        self.ingest_trust_file = os.environ.get("SYNERGIA_INGEST_TRUST_FILE", "").strip()
         self.gateway_internal_url = os.environ.get(
             "SYNERGIA_GATEWAY_INTERNAL_URL", "http://127.0.0.1:8787").rstrip("/")
         self.collector_otlp_url = os.environ.get(

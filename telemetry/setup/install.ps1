@@ -1,6 +1,11 @@
 <#
 Synergia CLI employee installer for Windows (Windows PowerShell 5.1 or PowerShell 7).
 
+Employees normally receive this inside Synergia-Setup.cmd and just double-click it.
+After installation a copy (without the one-time token) is kept at
+%LOCALAPPDATA%\Synergia\bin\synergia-install.ps1, with Start menu shortcuts
+"Synergia - Check status", "Synergia - Repair" and "Synergia - Stop monitoring".
+
   powershell -NoProfile -ExecutionPolicy Bypass -File .\synergia-install.ps1 install -Server URL
   ... status | repair | disable | enable | uninstall
 
@@ -27,9 +32,13 @@ $ErrorActionPreference = 'Stop'
 $ServerDefault = '__SYNERGIA_SERVER__'
 $TokenDefault = '__SYNERGIA_TOKEN__'
 $AgentSha256 = '__SYNERGIA_AGENT_SHA256__'
+$AgentB64 = '__SYNERGIA_AGENT_B64__'
+$TrustB64 = '__SYNERGIA_TRUST_B64__'
 if ($ServerDefault -like '__SYNERGIA*') { $ServerDefault = '' }
 if ($TokenDefault -like '__SYNERGIA*') { $TokenDefault = '' }
 if ($AgentSha256 -like '__SYNERGIA*') { $AgentSha256 = '' }
+if ($AgentB64 -like '__SYNERGIA*') { $AgentB64 = '' }
+if ($TrustB64 -like '__SYNERGIA*') { $TrustB64 = '' }
 if (-not $Server) { $Server = $env:SYNERGIA_SERVER }
 if (-not $Server) { $Server = $ServerDefault }
 if ($Server) { $Server = $Server.TrimEnd('/') }
@@ -48,6 +57,8 @@ $Base = if ($env:SYNERGIA_AGENT_HOME) { $env:SYNERGIA_AGENT_HOME } else { Join-P
 $env:SYNERGIA_AGENT_HOME = $Base
 $AgentPath = Join-Path $Base 'bin\synergia-quota-agent.py'
 $TaskName = 'Synergia Agent'
+$SavedInstaller = Join-Path $Base 'bin\synergia-install.ps1'
+$MenuDir = Join-Path ([Environment]::GetFolderPath('Programs')) 'Synergia'
 $Scheduler = if ($env:SYNERGIA_SCHEDULER) { $env:SYNERGIA_SCHEDULER } else { 'auto' }
 
 function Find-Claude {
@@ -65,6 +76,10 @@ function Find-Python {
     $candidates = @()
     if (Get-Command py -ErrorAction SilentlyContinue) { $candidates += , @('py', '-3') }
     if (Get-Command python -ErrorAction SilentlyContinue) { $candidates += , @('python') }
+    foreach ($d in @(Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Programs\Python') -Filter 'Python3*' -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+        $exe = Join-Path $d.FullName 'python.exe'
+        if (Test-Path $exe) { $candidates += , @($exe) }
+    }
     foreach ($c in $candidates) {
         try {
             $exe = $c[0]; $pre = @($c | Select-Object -Skip 1)
@@ -81,10 +96,23 @@ function Check-Prereqs {
     if (-not $script:Claude) { Die 'Claude Code is not installed for this user. Install it, sign in with your work account, then rerun.' }
     Ok "Claude Code: $script:Claude"
     $script:Py = Find-Python
-    if (-not $script:Py) { Die 'Python 3.9+ is required. Install it from python.org (tick "Add to PATH"), then rerun.' }
+    if (-not $script:Py) { Install-Python; $script:Py = Find-Python }
+    if (-not $script:Py) { Die 'Python 3.9+ is required. Install it from python.org (tick "Add to PATH"), then run this setup again.' }
     $pyw = Join-Path (Split-Path $script:Py) 'pythonw.exe'
     $script:PyW = if (Test-Path $pyw) { $pyw } else { $script:Py }
     Ok "Python: $script:Py"
+}
+
+function Install-Python {
+    # Only with the user's agreement, only for this user (no administrator rights).
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    if (-not $winget) { return }
+    Write-Host ''
+    Write-Host '    Python 3 is needed to run the Synergia agent and is not installed.'
+    $a = Read-Host '    Install Python 3.12 for your Windows account now from the Windows Package Manager? Type Y to install'
+    if ($a.Trim().ToUpper() -ne 'Y') { return }
+    Say 'Installing Python 3.12 for this user (takes a minute)'
+    & $winget.Source install -e --id Python.Python.3.12 --scope user --silent --accept-package-agreements --accept-source-agreements | Out-Host
 }
 
 function Invoke-Agent([string[]]$AgentArgs) {
@@ -103,6 +131,11 @@ function Install-Agent {
     Protect-Folder $Base
     $src = $Agent
     $tmp = $null
+    if (-not $src -and $AgentB64) {
+        $tmp = [IO.Path]::GetTempFileName()
+        [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String($AgentB64))
+        $src = $tmp
+    }
     if (-not $src -and $PSCommandPath) {
         $local = Join-Path (Split-Path $PSCommandPath) 'synergia-quota-agent.py'
         if (Test-Path $local) { $src = $local }
@@ -122,6 +155,42 @@ function Install-Agent {
     Copy-Item -Force $src $AgentPath
     if ($tmp) { Remove-Item -Force $tmp }
     Ok "Agent: $AgentPath"
+}
+
+function Use-EmbeddedTrust {
+    # Pinned certificate of the Synergia gateway (HTTPS). Verification stays on.
+    if ($CaFile -or -not $TrustB64) { return }
+    New-Item -ItemType Directory -Force -Path $Base | Out-Null
+    $script:CaFile = Join-Path $Base 'server-trust-install.pem'
+    [IO.File]::WriteAllBytes($script:CaFile, [Convert]::FromBase64String($TrustB64))
+}
+
+function Save-Installer {
+    # Keep a copy without the one-time token for status / repair / uninstall.
+    if (-not $PSCommandPath) { return }
+    $text = [IO.File]::ReadAllText($PSCommandPath)
+    $text = [regex]::Replace($text, "(?m)^\`$TokenDefault = '[^']*'", "`$`$TokenDefault = ''")
+    New-Item -ItemType Directory -Force -Path (Split-Path $SavedInstaller) | Out-Null
+    if ($PSCommandPath -ne $SavedInstaller) {
+        [IO.File]::WriteAllText($SavedInstaller, $text, (New-Object Text.UTF8Encoding $true))
+    }
+    New-Item -ItemType Directory -Force -Path $MenuDir | Out-Null
+    $shell = New-Object -ComObject WScript.Shell
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $q = $SavedInstaller.Replace("'", "''")
+    foreach ($item in @(@('Synergia - Check status', 'status'), @('Synergia - Repair', 'repair'),
+                        @('Synergia - Stop monitoring', 'uninstall'))) {
+        $lnk = $shell.CreateShortcut((Join-Path $MenuDir ($item[0] + '.lnk')))
+        $lnk.TargetPath = $ps
+        $lnk.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command `"& '$q' $($item[1]); Read-Host 'Press Enter to close'`""
+        $lnk.Description = $item[0]
+        $lnk.Save()
+    }
+    Ok "Start menu: Synergia - Check status / Repair / Stop monitoring"
+}
+
+function Remove-Installer {
+    Remove-Item -Recurse -Force $MenuDir -ErrorAction SilentlyContinue
 }
 
 function Install-Scheduler {
@@ -158,6 +227,7 @@ try {
         'install' {
             Check-Prereqs
             Install-Agent
+            Use-EmbeddedTrust
             Say 'Verifying your Claude account and enrolling'
             if (-not $Server) { $Server = Get-ConfiguredServer }
             if (-not $Server) { Die 'Pass -Server URL (from your enrollment invitation).' }
@@ -174,8 +244,11 @@ try {
                 Invoke-Agent @('verify-telemetry', '--wait', '90')
             }
             Install-Scheduler
+            Save-Installer
+            if ($CaFile -and $CaFile.EndsWith('server-trust-install.pem')) { Remove-Item -Force $CaFile -ErrorAction SilentlyContinue }
             Say 'Installation complete'
             Write-Host '    Restart any open Claude Code sessions to start sending telemetry.'
+            Write-Host '    Start menu > Synergia has "Check status", "Repair" and "Stop monitoring".'
         }
         'status' {
             Check-Prereqs
@@ -191,6 +264,7 @@ try {
             Invoke-Agent @('configure-otel')
             Invoke-Agent @('report')
             Install-Scheduler
+            Save-Installer
             Say 'Repair complete'
         }
         'disable' {
@@ -203,6 +277,7 @@ try {
             Check-Prereqs
             Remove-Scheduler
             if (Test-Path $AgentPath) { Invoke-Agent @('uninstall') }
+            Remove-Installer
             Remove-Item -Recurse -Force (Join-Path $Base 'bin') -ErrorAction SilentlyContinue
             Say 'Uninstalled'
         }
@@ -210,3 +285,4 @@ try {
 } catch {
     Die $_.Exception.Message
 }
+exit 0

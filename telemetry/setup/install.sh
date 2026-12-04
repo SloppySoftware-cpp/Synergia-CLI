@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Synergia CLI employee installer for Linux and macOS.
 #
+# Employees normally receive a personalised copy (synergia-setup.sh) and run:
+#   bash ~/Downloads/synergia-setup.sh
+# After installation a copy without the one-time token is kept in the agent
+# folder (bin/synergia-install.sh) for status / repair / uninstall.
+#
 #   bash synergia-install.sh install   --server URL   # enroll this computer (token: SYNERGIA_ENROLL_TOKEN or prompt)
 #   bash synergia-install.sh status                    # local + server status, scheduler state
 #   bash synergia-install.sh repair                    # reinstall agent, settings and scheduler; send a report
@@ -17,6 +22,8 @@ set -euo pipefail
 SYNERGIA_SERVER_DEFAULT="__SYNERGIA_SERVER__"
 SYNERGIA_TOKEN_DEFAULT="__SYNERGIA_TOKEN__"
 SYNERGIA_AGENT_SHA256="__SYNERGIA_AGENT_SHA256__"
+SYNERGIA_AGENT_B64="__SYNERGIA_AGENT_B64__"
+SYNERGIA_TRUST_B64="__SYNERGIA_TRUST_B64__"
 
 ACTION="install"
 SERVER="${SYNERGIA_SERVER:-}"
@@ -45,6 +52,8 @@ die()  { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 [[ "$SYNERGIA_SERVER_DEFAULT" == __SYNERGIA* ]] && SYNERGIA_SERVER_DEFAULT=""
 [[ "$SYNERGIA_TOKEN_DEFAULT" == __SYNERGIA* ]] && SYNERGIA_TOKEN_DEFAULT=""
 [[ "$SYNERGIA_AGENT_SHA256" == __SYNERGIA* ]] && SYNERGIA_AGENT_SHA256=""
+[[ "$SYNERGIA_AGENT_B64" == __SYNERGIA* ]] && SYNERGIA_AGENT_B64=""
+[[ "$SYNERGIA_TRUST_B64" == __SYNERGIA* ]] && SYNERGIA_TRUST_B64=""
 SERVER="${SERVER:-$SYNERGIA_SERVER_DEFAULT}"
 SERVER="${SERVER%/}"
 export SYNERGIA_ENROLL_TOKEN="${SYNERGIA_ENROLL_TOKEN:-$SYNERGIA_TOKEN_DEFAULT}"
@@ -90,6 +99,27 @@ check_prereqs() {
 
 agent() { "$PY" "$AGENT" "$@" --claude "$CLAUDE"; }
 
+b64_to_file() {  # base64 text in $1 -> file $2 (portable: uses the Python already found)
+  printf '%s' "$1" | "$PY" -c 'import base64,sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))' > "$2"
+}
+
+use_embedded_trust() {
+  # Pinned certificate of the Synergia gateway (HTTPS). Verification stays on.
+  [[ -z "$CA_FILE" && -n "$SYNERGIA_TRUST_B64" ]] || return 0
+  mkdir -p "$BASE"; chmod 700 "$BASE"
+  CA_FILE="$BASE/server-trust-install.pem"
+  b64_to_file "$SYNERGIA_TRUST_B64" "$CA_FILE"
+}
+
+save_installer() {
+  # Keep a copy without the one-time token for status / repair / uninstall.
+  local self="${BASH_SOURCE[0]}" dest="$BASE/bin/synergia-install.sh"
+  [[ -f "$self" ]] || return 0
+  [[ "$(cd "$(dirname "$self")" && pwd)/$(basename "$self")" == "$dest" ]] && return 0
+  sed 's/^SYNERGIA_TOKEN_DEFAULT=.*/SYNERGIA_TOKEN_DEFAULT=""/' "$self" > "$dest.tmp" && chmod 700 "$dest.tmp" && mv "$dest.tmp" "$dest"
+  ok "Saved installer: $dest"
+}
+
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
   else shasum -a 256 "$1" | cut -d' ' -f1; fi
@@ -99,6 +129,9 @@ install_agent() {
   say "Installing the Synergia agent"
   mkdir -p "$BASE/bin"; chmod 700 "$BASE"
   local src="$AGENT_SRC" tmp=""
+  if [[ -z "$src" && -n "$SYNERGIA_AGENT_B64" ]]; then
+    tmp="$(mktemp)"; b64_to_file "$SYNERGIA_AGENT_B64" "$tmp"; src="$tmp"
+  fi
   if [[ -z "$src" ]]; then
     local here; here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     [[ -f "$here/synergia-quota-agent.py" ]] && src="$here/synergia-quota-agent.py"
@@ -106,7 +139,7 @@ install_agent() {
   if [[ -z "$src" ]]; then
     [[ -n "$SERVER" ]] || die "No --server given and no local agent file found."
     tmp="$(mktemp)"
-    curl -fsSL "$SERVER/ingest/v1/agent.py" -o "$tmp" || die "Could not download the agent from $SERVER (tunnel or network down?)."
+    curl -fsSL ${CA_FILE:+--cacert "$CA_FILE"} "$SERVER/ingest/v1/agent.py" -o "$tmp" || die "Could not download the agent from $SERVER (tunnel or network down?)."
     src="$tmp"
   fi
   if [[ -n "$SYNERGIA_AGENT_SHA256" ]]; then
@@ -200,6 +233,7 @@ case "$ACTION" in
   install)
     check_prereqs
     install_agent
+    use_embedded_trust
     say "Verifying your Claude account and enrolling"
     if [[ -z "$SERVER" ]]; then
       SERVER="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("server",""))' "$BASE/config.json" 2>/dev/null || true)"
@@ -215,9 +249,11 @@ case "$ACTION" in
       agent verify-telemetry --wait 90
     fi
     install_scheduler
+    save_installer
+    if [[ "$CA_FILE" == "$BASE/server-trust-install.pem" ]]; then rm -f "$CA_FILE"; fi
     say "Installation complete"
     echo "    Restart any open Claude Code sessions to start sending telemetry."
-    echo "    Status: bash $0 status    Remove: bash $0 uninstall"
+    echo "    Status: bash \"$BASE/bin/synergia-install.sh\" status    Remove: bash \"$BASE/bin/synergia-install.sh\" uninstall"
     ;;
   status)
     check_prereqs
@@ -232,6 +268,7 @@ case "$ACTION" in
     agent configure-otel
     agent report
     install_scheduler
+    save_installer
     say "Repair complete"
     ;;
   disable)

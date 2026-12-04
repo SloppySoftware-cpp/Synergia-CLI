@@ -14,8 +14,16 @@ Routes (nothing else is served; no docs, no data reads):
 Metrics are checked against the enrolled identity and forwarded to the local
 OpenTelemetry Collector; Prometheus, Grafana and the admin API stay private.
 
-Run: python -m app.gateway  (SYNERGIA_GATEWAY_HOST / _PORT / _TLS_CERT / _TLS_KEY).
-Binding to a non-loopback address without TLS is refused.
+Run: python -m app.gateway
+
+Listeners (one process):
+  SYNERGIA_GATEWAY_HOST/_PORT          plain HTTP, loopback only (default 127.0.0.1:8787;
+                                       local agents, SSH-tunnel pilot, API health checks)
+  SYNERGIA_GATEWAY_TLS_HOST/_TLS_PORT  HTTPS for employee machines (e.g. 192.168.70.32:8443),
+                                       with SYNERGIA_GATEWAY_TLS_CERT and _TLS_KEY
+  SYNERGIA_GATEWAY_ALLOWED_CIDRS       source networks allowed to reach the gateway
+                                       (comma separated; loopback is always allowed)
+A non-loopback listener without TLS is refused.
 """
 import ipaddress
 import json
@@ -55,6 +63,41 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Synergia ingestion gateway", version=__version__, lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
+
+
+def _parse_cidrs(raw: str) -> list:
+    nets = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if part:
+            nets.append(ipaddress.ip_network(part, strict=False))
+    return nets
+
+
+ALLOWED_NETS = _parse_cidrs(os.environ.get("SYNERGIA_GATEWAY_ALLOWED_CIDRS", ""))
+
+
+def source_allowed(host: str | None, nets: list | None = None) -> bool:
+    """Loopback is always allowed; other sources only from the approved networks."""
+    nets = ALLOWED_NETS if nets is None else nets
+    try:
+        ip = ipaddress.ip_address(host or "")
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    return any(ip in n for n in nets)
+
+
+@app.middleware("http")
+async def _source_filter(request: Request, call_next):
+    host = request.client.host if request.client else None
+    if not source_allowed(host):
+        log.warning("refused connection from non-approved network %s", host)
+        return JSONResponse(status_code=403, content={"detail": "Network not approved for Synergia ingestion."})
+    return await call_next(request)
 ingest = Depends(require_ingest())
 
 
@@ -247,22 +290,65 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+def _listeners(env=os.environ) -> list[dict]:
+    """Validated listener specs; raises ValueError on an unsafe configuration."""
+    out = []
+    host = env.get("SYNERGIA_GATEWAY_HOST", "127.0.0.1")
+    port = int(env.get("SYNERGIA_GATEWAY_PORT", "8787"))
+    cert = env.get("SYNERGIA_GATEWAY_TLS_CERT", "")
+    key = env.get("SYNERGIA_GATEWAY_TLS_KEY", "")
+    tls_host = env.get("SYNERGIA_GATEWAY_TLS_HOST", "")
+    tls_port = int(env.get("SYNERGIA_GATEWAY_TLS_PORT", "8443"))
+    if bool(cert) != bool(key):
+        raise ValueError("Set both SYNERGIA_GATEWAY_TLS_CERT and SYNERGIA_GATEWAY_TLS_KEY.")
+    if tls_host and not cert:
+        raise ValueError("SYNERGIA_GATEWAY_TLS_HOST needs SYNERGIA_GATEWAY_TLS_CERT and _KEY.")
+    if host:
+        if tls_host or not cert:
+            # plain listener: loopback only
+            if not _is_loopback(host):
+                raise ValueError("Refusing to bind the ingestion gateway to a non-loopback address without "
+                                 "TLS. Provide approved certificates or use the SSH-tunnel pilot.")
+            out.append({"host": host, "port": port})
+        else:
+            # legacy single-listener TLS mode (HOST/PORT with a certificate)
+            out.append({"host": host, "port": port, "ssl_certfile": cert, "ssl_keyfile": key})
+    if tls_host:
+        for path in (cert, key):
+            if not os.path.isfile(path):
+                raise ValueError(f"TLS file not found: {path}")
+        out.append({"host": tls_host, "port": tls_port, "ssl_certfile": cert, "ssl_keyfile": key})
+    if not out:
+        raise ValueError("No listener configured.")
+    if any(not _is_loopback(l["host"]) for l in out) and not ALLOWED_NETS:
+        raise ValueError("Set SYNERGIA_GATEWAY_ALLOWED_CIDRS (approved office networks) before exposing "
+                         "the gateway beyond loopback.")
+    return out
+
+
 def main() -> int:
+    import asyncio
     import uvicorn
 
-    host = os.environ.get("SYNERGIA_GATEWAY_HOST", "127.0.0.1")
-    port = int(os.environ.get("SYNERGIA_GATEWAY_PORT", "8787"))
-    cert = os.environ.get("SYNERGIA_GATEWAY_TLS_CERT", "")
-    key = os.environ.get("SYNERGIA_GATEWAY_TLS_KEY", "")
-    if bool(cert) != bool(key):
-        print("Set both SYNERGIA_GATEWAY_TLS_CERT and SYNERGIA_GATEWAY_TLS_KEY.", file=sys.stderr)
+    try:
+        specs = _listeners()
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
         return 2
-    if not _is_loopback(host) and not cert:
-        print("Refusing to bind the ingestion gateway to a non-loopback address without TLS. "
-              "Provide approved certificates or use the SSH-tunnel pilot.", file=sys.stderr)
-        return 2
-    kwargs = {"ssl_certfile": cert, "ssl_keyfile": key} if cert else {}
-    uvicorn.run(app, host=host, port=port, proxy_headers=False, server_header=False, **kwargs)
+    # The app lifespan (shared HTTP client) runs once, on the first listener.
+    servers = [uvicorn.Server(uvicorn.Config(app, proxy_headers=False, server_header=False,
+                                             lifespan="on" if i == 0 else "off", **spec))
+               for i, spec in enumerate(specs)]
+    for spec in specs:
+        log.info("listening on %s://%s:%s", "https" if spec.get("ssl_certfile") else "http",
+                 spec["host"], spec["port"])
+    if ALLOWED_NETS:
+        log.info("approved source networks: %s", ", ".join(map(str, ALLOWED_NETS)))
+
+    async def run():
+        await asyncio.gather(*(s.serve() for s in servers))
+
+    asyncio.run(run())
     return 0
 
 

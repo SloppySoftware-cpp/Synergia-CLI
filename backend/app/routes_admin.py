@@ -125,9 +125,11 @@ def _onboarding_package(emp: dict, token: str, expires_at: int) -> dict:
         "token_expires_at": expires_at,
         "single_use": True,
         "server": settings.public_ingest_url,
-        "network_mode": "ssh_tunnel_pilot" if settings.public_ingest_url.startswith(
-            ("http://127.0.0.1", "http://localhost")) else "https_gateway",
+        "network_mode": "ssh_tunnel_pilot" if onboarding.tunnel_mode() else "https_gateway",
         "tunnel_command": onboarding.tunnel_command(),
+        "server_certificate_sha256": onboarding.trust_sha256(),
+        "setup_files": {"windows": onboarding.WINDOWS_SETUP_NAME, "macos": onboarding.POSIX_SETUP_NAME,
+                        "linux": onboarding.POSIX_SETUP_NAME},
         "commands": onboarding.commands(token=token),
         "instructions": {os_: onboarding.instructions(os_) for os_ in ("windows", "macos", "linux")},
         "recommended_os": emp.get("os") or "linux",
@@ -232,8 +234,7 @@ async def onboarding_script(request: Request, who=admin):
     inv, reason = store.redeem_invitation(token)
     if not inv:
         raise HTTPException(status_code=400, detail=f"Token not usable ({reason}); regenerate the invitation.")
-    script = onboarding.render_installer(os_name, token=token)
-    name = "synergia-install.ps1" if os_name == "windows" else "synergia-install.sh"
+    name, script = onboarding.render_package(os_name, token=token)
     store.audit(who["actor"], "onboarding.script_rendered", inv["employee_id"], {"os": os_name})
     return JSONResponse(headers=NO_STORE, content={"filename": name, "script": script})
 
