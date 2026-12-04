@@ -51,3 +51,41 @@ def require_role(minimum: str):
         return {"role": role}
 
     return dependency
+
+
+def require_ingest():
+    """Dependency for quota ingestion: a reporter key or an admin key.
+
+    Reporter keys can only write quota observations; they cannot read any data
+    (require_role never accepts them). A reporter key bound to an email may only
+    report that account. Returns {"role", "bound_email"}.
+    """
+
+    async def dependency(x_api_key: str | None = Header(default=None)) -> dict:
+        if not (settings.api_keys or settings.reporter_keys):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="API authentication is not configured.",
+            )
+        if not x_api_key:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing X-API-Key header.",
+                headers={"WWW-Authenticate": "ApiKey"},
+            )
+        bound = None
+        matched_reporter = False
+        for key, email in settings.reporter_keys.items():
+            if hmac.compare_digest(x_api_key, key):
+                matched_reporter, bound = True, email or None
+        if matched_reporter:
+            return {"role": "reporter", "bound_email": bound}
+        role = _match_key(x_api_key)
+        if role == "admin":
+            return {"role": "admin", "bound_email": None}
+        if role is not None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                detail="Requires reporter or admin role.")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key.")
+
+    return dependency

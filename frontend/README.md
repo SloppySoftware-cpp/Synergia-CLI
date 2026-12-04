@@ -17,6 +17,12 @@ resource inventory, telemetry connection status, and settings, and deep-links to
 - **Settings** — API base URL, API key (stored in this browser only), Grafana URL,
   demo toggle, and a connection test.
 
+## Limits tab
+
+Two separate panels: **Subscription limits (actual)**, as reported by each user's Claude Code via the
+quota agent, with freshness and reset handling; and **Observed consumption (OpenTelemetry, not quota)** for
+rolling 5h/7d windows. Demo mode labels both as synthetic.
+
 ## Demo vs live
 
 The unauthenticated LAN origin is **demo-only**: on any non-loopback, non-HTTPS
@@ -36,5 +42,5 @@ npm run dev            # http://127.0.0.1:5186  (proxies /api -> :8000)
 ```
 
 For live use over the tunnel, open `http://127.0.0.1:5186`, then in **Settings**
-set the API base to `http://127.0.0.1:8000/api` and paste your API key (the
+paste your API key (the API server defaults to `http://127.0.0.1:8000`, with or without `/api`; the
 backend's CORS allows the loopback frontend origin).
