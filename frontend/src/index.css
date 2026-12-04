@@ -2,13 +2,70 @@
 @tailwind components;
 @tailwind utilities;
 
-html,
-body,
-#root {
-  height: 100%;
+/* Design tokens (RGB triplets). Light is the default theme. */
+:root {
+  --c-canvas: 250 249 245;      /* #FAF9F5 main background */
+  --c-sidebar: 240 238 230;     /* #F0EEE6 */
+  --c-card: 255 255 255;        /* #FFFFFF */
+  --c-subtle: 245 243 236;      /* table headers, hovers */
+  --c-line: 229 226 217;        /* #E5E2D9 borders */
+  --c-ink: 38 37 30;            /* #26251E primary text */
+  --c-muted: 115 114 108;       /* #73726C secondary text */
+  --c-accent: 217 119 87;       /* #D97757 terracotta */
+  --c-accent-hover: 196 97 67;  /* #C46143 */
+  --c-accent-ink: 177 80 47;    /* #B1502F accent as text (5.2:1 on white) */
+  --c-ok: 57 132 90;            /* #39845A */
+  --c-ok-ink: 47 110 74;
+  --c-warn: 212 154 50;         /* #D49A32 (fills only) */
+  --c-warn-ink: 143 98 16;      /* amber as text (4.9:1 on white) */
+  --c-crit: 201 75 64;          /* #C94B40 */
+  --c-crit-ink: 176 60 51;
+  color-scheme: light;
 }
+
+.dark {
+  --c-canvas: 30 29 26;
+  --c-sidebar: 38 37 33;
+  --c-card: 43 42 38;
+  --c-subtle: 51 50 45;
+  --c-line: 61 59 53;
+  --c-ink: 240 238 230;
+  --c-muted: 168 166 157;
+  --c-accent: 217 119 87;
+  --c-accent-hover: 224 138 109;
+  --c-accent-ink: 233 150 122;
+  --c-ok: 91 175 125;
+  --c-ok-ink: 120 196 150;
+  --c-warn: 224 173 79;
+  --c-warn-ink: 232 189 106;
+  --c-crit: 224 108 97;
+  --c-crit-ink: 236 132 122;
+  color-scheme: dark;
+}
+
+html, body, #root { height: 100%; }
 body {
   margin: 0;
-  background: #0b1220;
-  color: #eff5fc;
+  @apply bg-canvas text-ink font-sans antialiased;
+  font-feature-settings: "cv11", "ss01";
+}
+h1, h2, h3 { @apply text-ink; }
+:focus-visible { outline: 2px solid rgb(var(--c-accent)); outline-offset: 2px; border-radius: 6px; }
+::selection { background: rgb(var(--c-accent) / 0.22); }
+.tabular { font-variant-numeric: tabular-nums; }
+
+@layer components {
+  .input {
+    @apply w-full rounded-control border border-line bg-card px-3 py-2 text-sm text-ink placeholder:text-muted/70
+           transition-colors focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20
+           disabled:cursor-not-allowed disabled:opacity-60;
+  }
+  .label { @apply mb-1.5 block text-[13px] font-medium text-ink; }
+  .hint { @apply mt-1 text-xs text-muted; }
+  .link { @apply text-accent-ink underline-offset-2 hover:underline; }
+  .skeleton { @apply animate-pulse rounded bg-subtle; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
 }

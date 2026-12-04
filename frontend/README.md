@@ -1,27 +1,39 @@
 # Synergia CLI — frontend
 
-Dark-themed React / Vite / Tailwind dashboard for Claude Code usage. Lean by
-design: it renders the organization overview, per-user utilization, enrollment,
-resource inventory, telemetry connection status, and settings, and deep-links to
-**Grafana** for the heavy time-series charts (no duplication).
+React / Vite / Tailwind dashboard for organization-wide Claude Code usage: enrollment, actual
+subscription limits, observed consumption, resources and settings. Heavy time-series charts stay in
+**Grafana** (linked from the sidebar, opened in the matching light or dark theme).
+
+## Design
+
+Light theme by default, with dark and system options (stored in this browser as `synergia.theme`).
+Colors are CSS variables in `src/index.css` mapped to Tailwind tokens in `tailwind.config.js`
+(`canvas`, `sidebar`, `card`, `line`, `ink`, `muted`, `accent`, `ok`, `warn`, `crit`); change them
+there only. Serif headings (Source Serif 4), sans-serif body (Inter), both bundled, no external font
+requests. Lucide icons. Reusable components are in `src/ui.jsx`.
+
+Contrast: body and secondary text meet WCAG AA on all surfaces. Accent and warning colors used as
+text use darker variants (`accent-ink`, `warn-ink`). White text on the primary accent button is
+3.1:1, below AA for small text; switch `--c-accent` to the darker accent if that matters.
 
 ## Views
 
-- **Overview** — total tokens, estimated cost, sessions, active users, token-type
-  and per-model breakdown, last observed activity.
-- **Users** — searchable, sortable per-user table with in/out/cache split and an
-  Enrol action for accounts seen in telemetry but not yet enrolled.
-- **Enrollment** — enrol/remove accounts (admin), map account UUID to label/team.
-- **Resources** — registered compute; **Connect** copies `ssh <alias>` so each
-  person connects with their own authorized SSH identity (no shared sessions).
-- **Settings** — API base URL, API key (stored in this browser only), Grafana URL,
-  demo toggle, and a connection test.
+Collapsible sidebar with a connection indicator; hash routes (`#/users` and so on).
 
-## Limits tab
-
-Two separate panels: **Subscription limits (actual)**, as reported by each user's Claude Code via the
-quota agent, with freshness and reset handling; and **Observed consumption (OpenTelemetry, not quota)** for
-rolling 5h/7d windows. Demo mode labels both as synthetic.
+- **Overview**: fleet counts (registered, connected, reporting, stale, near limits), highest
+  subscription usage, telemetry pipeline health, recent alerts, observed consumption.
+- **Users**: employees with department, plan, five-hour and weekly used / left / reset, observed
+  tokens, last report and status; search, sort and filters. Row opens details (regenerate
+  invitation, revoke, offboard). Telemetry-only accounts can still be mapped to a label.
+- **Limits**: actual subscription limits per account with 7-day history and org trend, kept separate
+  from OpenTelemetry consumption. Unknown is shown as Unknown, never as zero.
+- **Enrollment**: four-step wizard (employee information; account and monitoring authorization;
+  generate invitation; installation and connection verification with live status polling) and
+  the enrollment directory. The token is shown once and never stored in the browser.
+- **Resources**: registered compute; **Connect** shows `ssh <alias>` for the user's own SSH identity.
+  It never connects anyone to another employee's Claude session.
+- **Settings**: API connection and key (this browser only), appearance, alert thresholds and
+  channel (admin), privacy notes.
 
 ## Demo vs live
 
@@ -29,7 +41,7 @@ The unauthenticated LAN origin is **demo-only**: on any non-loopback, non-HTTPS
 origin the app forces demo mode (clearly banner-labelled, synthetic data, live
 controls disabled). Live data requires a private origin — loopback via the SSH
 tunnel, or authenticated HTTPS. It never shows synthetic data as live, and
-missing telemetry renders as **Unknown**, not zero. Auto-refreshes every 20 s.
+missing telemetry renders as **Unknown**, not zero. Auto-refreshes every 20 s. Viewers see masked emails and no admin actions.
 
 ## Build & serve
 

@@ -16,20 +16,35 @@ The probe runs with telemetry forced off, so it does not add sessions to the
 OpenTelemetry consumption data, and with session persistence off, so it leaves
 no transcripts.
 
-Usage:
+Enrolled use (installed by install.sh / install.ps1):
+  synergia-quota-agent.py enroll --server URL   # token from SYNERGIA_ENROLL_TOKEN or a prompt
+  synergia-quota-agent.py report                # send one quota observation (scheduler runs this)
+  synergia-quota-agent.py configure-otel        # merge OTel settings into ~/.claude/settings.json
+  synergia-quota-agent.py unconfigure-otel      # restore the settings this agent changed
+  synergia-quota-agent.py verify-telemetry      # zero-token check that metrics reach the server
+  synergia-quota-agent.py otel-headers          # used by Claude Code's otelHeadersHelper
+  synergia-quota-agent.py status | rotate | uninstall
+
+Legacy use (unchanged):
   synergia-quota-agent.py                 # print the sanitized observation (dry run)
   synergia-quota-agent.py --push URL      # POST to the Synergia API (key from env)
   synergia-quota-agent.py --write PATH    # write the observation to a local file
 
-The reporter key is read from the SYNERGIA_REPORTER_KEY environment variable,
-never from the command line (so it does not appear in process listings).
+Secrets are never taken from the command line (process listings are visible
+to other users): the legacy reporter key comes from SYNERGIA_REPORTER_KEY, the
+enrollment token from SYNERGIA_ENROLL_TOKEN or a hidden prompt, and the
+reporter credential is stored in a file readable only by this user.
 """
 import argparse
 import datetime as dt
+import getpass
 import json
 import os
+import platform
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -38,6 +53,8 @@ import urllib.error
 import urllib.request
 
 SCHEMA = 1
+AGENT_VERSION = "2.0.0"
+DISCLOSURE_VERSION = "2026-12-04"
 _KIND = re.compile(r"^[a-z0-9_.:-]{1,40}$")
 # Force telemetry off for the probe so it never inflates OTel session counts.
 _PROBE_SETTINGS = json.dumps({"env": {
@@ -55,6 +72,7 @@ def _run(cmd, timeout):
     try:
         proc = subprocess.run(
             cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
             timeout=timeout, cwd=os.path.expanduser("~"),
         )
     except FileNotFoundError:
@@ -192,13 +210,439 @@ def write_file(observation, path):
     os.replace(tmp, path)
 
 
-def main():
+# ============================================================ enrolled mode
+DISCLOSURE = """
+SYNERGIA CLAUDE CODE USAGE MONITORING: DISCLOSURE ({version})
+
+Your employer (INGSOL) monitors Claude Code subscription usage so administrators
+can plan capacity. If you authorize it, this computer will send to the
+Synergia server, for YOUR OWN signed-in Claude account only:
+
+  * Subscription limits from Claude Code's /usage report: five-hour and weekly
+    percent used, reset times, severity. Checked about every 15 minutes.
+  * Claude Code OpenTelemetry METRICS: token counts, estimated cost, session
+    counts, active time, model names, your Claude account and organization IDs.
+  * Your work email, organization name, plan type, hostname and OS, to match
+    the reports to your enrollment.
+
+It does NOT collect: prompts, responses, code, file contents, tool inputs,
+Claude passwords, OAuth tokens, browser cookies or SSH passwords. Prompt and
+event logging stay disabled.
+
+Who can see it: Synergia administrators and authorized viewers. Data is kept
+for the configured retention period (default 90 days for quota history).
+You can stop monitoring at any time with the installer's "uninstall" command,
+which also revokes this computer's access on the server.
+"""
+
+
+class Paths:
+    def __init__(self):
+        system = platform.system()
+        if system == "Windows":
+            base = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Synergia")
+        elif system == "Darwin":
+            base = os.path.expanduser("~/Library/Application Support/Synergia")
+        else:
+            base = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                                "synergia-agent")
+        self.base = os.environ.get("SYNERGIA_AGENT_HOME") or base
+        self.config = os.path.join(self.base, "config.json")
+        self.credential = os.path.join(self.base, "credential")
+        claude_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+        self.settings = os.path.join(claude_dir, "settings.json")
+
+
+def _restrict(path):
+    """Make a file readable and writable by the current user only."""
+    if os.name == "nt":
+        user = os.environ.get("USERNAME", "")
+        if user:
+            subprocess.run(["icacls", path, "/inheritance:r", "/grant:r", f"{user}:F"],
+                           capture_output=True, check=False)
+    else:
+        os.chmod(path, 0o600)
+
+
+def _atomic_write(path, text, private=False):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if private and os.name != "nt":
+        os.chmod(os.path.dirname(path), 0o700)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    if private:
+        _restrict(tmp)
+    os.replace(tmp, path)
+    if private:
+        _restrict(path)
+
+
+def load_config(paths):
+    try:
+        with open(paths.config, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(paths, cfg):
+    _atomic_write(paths.config, json.dumps(cfg, indent=2), private=True)
+
+
+def load_credential(paths):
+    try:
+        with open(paths.credential, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _check_server(url):
+    url = url.rstrip("/")
+    if not url.startswith(("https://", "http://127.0.0.1", "http://localhost", "http://[::1]")):
+        raise AgentError("Refusing plaintext HTTP to a non-loopback server; use https:// "
+                         "(or the SSH tunnel, which is http://127.0.0.1:PORT).")
+    return url
+
+
+def http(method, url, body=None, token=None, ca_file=None, timeout=30):
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"User-Agent": f"synergia-agent/{AGENT_VERSION}", "Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    ctx = ssl.create_default_context(cafile=ca_file) if (url.startswith("https://") and ca_file) else None
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            raw = resp.read()
+            return resp.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.loads(exc.read() or b"{}").get("detail", "")
+        except ValueError:
+            detail = ""
+        return exc.code, {"detail": detail or exc.reason}
+    except urllib.error.URLError as exc:
+        raise AgentError(f"Server unreachable at {url.split('/ingest')[0]}: {exc.reason}. "
+                         "Is the SSH tunnel or network path up?")
+
+
+def cmd_enroll(args, paths):
+    server = _check_server(args.server)
+    token = os.environ.get("SYNERGIA_ENROLL_TOKEN", "").strip()
+    cfg = load_config(paths)
+    if not token and cfg.get("server") and load_credential(paths):
+        code, st = http("GET", cfg["server"] + "/ingest/v1/status", token=load_credential(paths),
+                        ca_file=cfg.get("ca_file"))
+        if code == 200:
+            print(f"Already enrolled as {st.get('full_name')} (status {st.get('status')}); nothing to do.")
+            return 0
+    if not token:
+        if not sys.stdin.isatty():
+            raise AgentError("No enrollment token: set SYNERGIA_ENROLL_TOKEN or run interactively.")
+        token = getpass.getpass("Enrollment token (input hidden): ").strip()
+    ident = read_identity(args.claude, args.timeout)
+    print(f"Claude Code is signed in as {ident['email']} "
+          f"(organization: {ident['org_name'] or 'unknown'}, plan: {ident['subscription_type'] or 'unknown'}).")
+    print(DISCLOSURE.format(version=DISCLOSURE_VERSION))
+    if args.yes:
+        print("Authorization given with --accept-disclosure.")
+    else:
+        if not sys.stdin.isatty():
+            raise AgentError("Cannot ask for authorization without a terminal; nothing was enrolled.")
+        answer = input("Type YES to authorize monitoring of this account, anything else to cancel: ")
+        if answer.strip() != "YES":
+            print("Cancelled. Nothing was enrolled or changed.")
+            return 3
+    body = {
+        "token": token,
+        "identity": ident,
+        "host": {"hostname": socket.gethostname().split(".")[0][:63],
+                 "os": {"Windows": "windows", "Darwin": "macos"}.get(platform.system(), "linux")},
+        "consent": {"granted": True, "disclosure_version": DISCLOSURE_VERSION},
+        "agent_version": AGENT_VERSION,
+    }
+    code, resp = http("POST", server + "/ingest/v1/enroll", body, ca_file=args.ca_file)
+    if code != 200:
+        raise AgentError(f"Enrollment refused (HTTP {code}): {resp.get('detail')}")
+    _atomic_write(paths.credential, resp["credential"], private=True)
+    cfg.update({
+        "server": server, "ca_file": args.ca_file or None,
+        "employee_id": resp["employee"]["id"], "full_name": resp["employee"]["full_name"],
+        "email": resp["employee"]["email"], "enrolled_at": int(time.time()),
+        "credential_expires_at": resp["credential_expires_at"],
+        "disclosure_version": DISCLOSURE_VERSION, "agent_version": AGENT_VERSION,
+    })
+    save_config(paths, cfg)
+    print(f"Enrolled as {resp['employee']['full_name']}. Credential stored in {paths.credential} "
+          "(readable only by you).")
+    return 0
+
+
+def _require_enrolled(paths):
+    cfg, cred = load_config(paths), load_credential(paths)
+    if not (cfg.get("server") and cred):
+        raise AgentError("This computer is not enrolled. Run the installer with your enrollment token.")
+    return cfg, cred
+
+
+def _maybe_rotate(paths, cfg, cred):
+    exp = cfg.get("credential_expires_at") or 0
+    if exp and exp - time.time() < 30 * 86400:
+        code, resp = http("POST", cfg["server"] + "/ingest/v1/rotate", token=cred, ca_file=cfg.get("ca_file"))
+        if code == 200:
+            _atomic_write(paths.credential, resp["credential"], private=True)
+            cfg["credential_expires_at"] = resp["credential_expires_at"]
+            save_config(paths, cfg)
+            return resp["credential"]
+    return cred
+
+
+def cmd_report(args, paths):
+    cfg, cred = _require_enrolled(paths)
+    cred = _maybe_rotate(paths, cfg, cred)
+    obs = observe(args.claude, args.timeout)
+    if cfg.get("email") and obs["subject"]["email"] != cfg["email"]:
+        raise AgentError(f"Claude Code is now signed in as {obs['subject']['email']}, not the enrolled "
+                         f"account. Nothing was sent.")
+    code, resp = http("POST", cfg["server"] + "/ingest/v1/quota", obs, token=cred, ca_file=cfg.get("ca_file"))
+    if code not in (200, 201):
+        raise AgentError(f"Server rejected the report (HTTP {code}): {resp.get('detail')}")
+    cfg["last_report_at"] = obs["observed_at"]
+    save_config(paths, cfg)
+    if not args.quiet:
+        summary = ", ".join(f"{l['kind']} {l['percent']:g}%" for l in obs["limits"]) or "no limits reported"
+        print(f"Synergia: quota report sent ({summary}).")
+    return 0
+
+
+def cmd_otel_headers(args, paths):
+    """Print headers for Claude Code's otelHeadersHelper. Never fails loudly."""
+    cred = load_credential(paths)
+    print(json.dumps({"Authorization": f"Bearer {cred}"} if cred else {}))
+    return 0
+
+
+def _managed_settings(cfg):
+    exe, script = sys.executable, os.path.abspath(__file__)
+    if os.name == "nt":  # forward slashes work in both cmd and Git Bash
+        exe, script = exe.replace("\\", "/"), script.replace("\\", "/")
+    helper = f'"{exe}" "{script}" otel-headers'
+    env = {
+        "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+        "OTEL_METRICS_EXPORTER": "otlp",
+        "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL": "http/json",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": cfg["server"] + "/ingest/v1/metrics",
+        "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE": "cumulative",
+        "OTEL_METRICS_INCLUDE_ACCOUNT_UUID": "true",
+        "OTEL_LOGS_EXPORTER": "none",
+        "OTEL_LOG_USER_PROMPTS": "0",
+        "OTEL_LOG_TOOL_DETAILS": "0",
+    }
+    return env, helper
+
+
+def _read_settings(path):
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    try:
+        data = json.loads(text) if text.strip() else {}
+    except ValueError:
+        raise AgentError(f"{path} is not valid JSON; fix it first. Nothing was changed.")
+    if not isinstance(data, dict):
+        raise AgentError(f"{path} is not a JSON object; nothing was changed.")
+    return data
+
+
+def cmd_configure_otel(args, paths):
+    cfg, _ = _require_enrolled(paths)
+    settings = _read_settings(paths.settings)
+    env_want, helper = _managed_settings(cfg)
+    env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
+    prev = cfg.setdefault("otel_previous", {"env": {}, "otelHeadersHelper": None, "recorded": False})
+    first = not prev.get("recorded")
+    changed = False
+    for k, v in env_want.items():
+        if first:
+            prev["env"][k] = env.get(k)  # None = key was absent
+        if env.get(k) != v:
+            env[k] = v
+            changed = True
+    if first:
+        prev["otelHeadersHelper"] = settings.get("otelHeadersHelper")
+        prev["recorded"] = True
+    if settings.get("otelHeadersHelper") != helper:
+        settings["otelHeadersHelper"] = helper
+        changed = True
+    settings["env"] = env
+    if changed:
+        if os.path.exists(paths.settings):
+            backup = f"{paths.settings}.synergia-backup-{int(time.time())}"
+            shutil.copy2(paths.settings, backup)
+            print(f"Backed up existing Claude settings to {backup}")
+        _atomic_write(paths.settings, json.dumps(settings, indent=2) + "\n")
+        print(f"Merged Synergia telemetry settings into {paths.settings} (other settings untouched).")
+    else:
+        print("Claude telemetry settings already configured.")
+    cfg["otel_configured"] = True
+    save_config(paths, cfg)
+    return 0
+
+
+def cmd_unconfigure_otel(args, paths):
+    cfg = load_config(paths)
+    if not cfg.get("server") or not os.path.exists(paths.settings):
+        print("No Synergia telemetry settings to remove.")
+        return 0
+    settings = _read_settings(paths.settings)
+    env_want, helper = _managed_settings(cfg)
+    prev = cfg.get("otel_previous") or {"env": {}}
+    env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
+    for k, v in env_want.items():
+        if env.get(k) == v:  # only undo values this agent set and nobody changed since
+            old = prev.get("env", {}).get(k)
+            if old is None:
+                env.pop(k, None)
+            else:
+                env[k] = old
+    if settings.get("otelHeadersHelper") == helper:
+        if prev.get("otelHeadersHelper"):
+            settings["otelHeadersHelper"] = prev["otelHeadersHelper"]
+        else:
+            settings.pop("otelHeadersHelper", None)
+    if env:
+        settings["env"] = env
+    else:
+        settings.pop("env", None)
+    shutil.copy2(paths.settings, f"{paths.settings}.synergia-backup-{int(time.time())}")
+    _atomic_write(paths.settings, json.dumps(settings, indent=2) + "\n")
+    cfg["otel_configured"] = False
+    save_config(paths, cfg)
+    print("Removed Synergia telemetry settings; your previous values were restored.")
+    return 0
+
+
+def cmd_verify_telemetry(args, paths):
+    """Start one zero-token Claude Code session and wait for its metrics at the server."""
+    cfg, cred = _require_enrolled(paths)
+    start = int(time.time()) - 5
+    fast = json.dumps({"env": {"OTEL_METRIC_EXPORT_INTERVAL": "2000"}})
+    _run([args.claude, "-p", "/usage", "--no-session-persistence", "--settings", fast,
+          "--output-format", "json"], args.timeout)
+    deadline = time.time() + args.wait
+    while time.time() < deadline:
+        code, st = http("GET", cfg["server"] + "/ingest/v1/status", token=cred, ca_file=cfg.get("ca_file"))
+        if code == 200 and (st.get("last_otel_at") or 0) >= start:
+            print("Telemetry verified: metrics from this computer reached the Synergia server"
+                  + (" and your Claude account was linked." if st.get("account_uuid_bound") else "."))
+            return 0
+        time.sleep(3)
+    raise AgentError("No telemetry arrived within the wait time. Run 'status', check the tunnel or network "
+                     "path, and that ~/.claude/settings.json contains the Synergia settings.")
+
+
+def cmd_status(args, paths):
+    cfg, cred = load_config(paths), load_credential(paths)
+    out = {"enrolled": bool(cfg.get("server") and cred), "server": cfg.get("server"),
+           "employee": cfg.get("full_name"), "email": cfg.get("email"),
+           "credential_expires_at": cfg.get("credential_expires_at"),
+           "last_report_at": cfg.get("last_report_at"), "otel_configured": cfg.get("otel_configured", False),
+           "agent_version": AGENT_VERSION, "agent_path": os.path.abspath(__file__)}
+    if out["enrolled"]:
+        try:
+            code, st = http("GET", cfg["server"] + "/ingest/v1/status", token=cred, ca_file=cfg.get("ca_file"))
+            out["server_status"] = st if code == 200 else {"error": f"HTTP {code}: {st.get('detail')}"}
+        except AgentError as exc:
+            out["server_status"] = {"error": str(exc)}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        for k, v in out.items():
+            if k.endswith("_at") and isinstance(v, int):
+                v = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(v))
+            print(f"{k:24} {v}")
+    ok = out["enrolled"] and "error" not in (out.get("server_status") or {"error": 1})
+    return 0 if ok else 1
+
+
+def cmd_rotate(args, paths):
+    cfg, cred = _require_enrolled(paths)
+    code, resp = http("POST", cfg["server"] + "/ingest/v1/rotate", token=cred, ca_file=cfg.get("ca_file"))
+    if code != 200:
+        raise AgentError(f"Rotation refused (HTTP {code}): {resp.get('detail')}")
+    _atomic_write(paths.credential, resp["credential"], private=True)
+    cfg["credential_expires_at"] = resp["credential_expires_at"]
+    save_config(paths, cfg)
+    print("Credential rotated.")
+    return 0
+
+
+def cmd_uninstall(args, paths):
+    cfg, cred = load_config(paths), load_credential(paths)
+    cmd_unconfigure_otel(args, paths)
+    if cfg.get("server") and cred and not args.keep_server_access:
+        try:
+            code, _ = http("POST", cfg["server"] + "/ingest/v1/deactivate", token=cred, ca_file=cfg.get("ca_file"))
+            print("Server access revoked." if code == 200 else f"Could not revoke server access (HTTP {code}); "
+                  "ask your administrator to revoke it.")
+        except AgentError as exc:
+            print(f"Could not reach the server to revoke access ({exc}); ask your administrator to revoke it.")
+    for f in (paths.credential, paths.config):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    print("Synergia agent data removed from this computer.")
+    return 0
+
+
+COMMANDS = {
+    "enroll": cmd_enroll, "report": cmd_report, "otel-headers": cmd_otel_headers,
+    "configure-otel": cmd_configure_otel, "unconfigure-otel": cmd_unconfigure_otel,
+    "verify-telemetry": cmd_verify_telemetry, "status": cmd_status, "rotate": cmd_rotate,
+    "uninstall": cmd_uninstall,
+}
+
+
+def main_enrolled(argv):
+    p = argparse.ArgumentParser(prog="synergia-quota-agent.py")
+    p.add_argument("command", choices=sorted(COMMANDS))
+    p.add_argument("--server", help="Synergia ingestion URL (enroll).")
+    p.add_argument("--ca-file", help="Internal CA bundle for https servers.")
+    p.add_argument("--accept-disclosure", dest="yes", action="store_true",
+                   help="Record authorization without an interactive prompt (managed rollout).")
+    p.add_argument("--claude", default=shutil.which("claude") or "claude")
+    p.add_argument("--timeout", type=int, default=90)
+    p.add_argument("--wait", type=int, default=90, help="verify-telemetry wait, seconds.")
+    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--keep-server-access", action="store_true")
+    args = p.parse_args(argv)
+    if args.command == "enroll" and not args.server:
+        p.error("enroll needs --server")
+    try:
+        return COMMANDS[args.command](args, Paths())
+    except AgentError as exc:
+        if args.command == "otel-headers":
+            print("{}")
+            return 0
+        print(f"Synergia agent: {exc}", file=sys.stderr)
+        return 1
+
+
+# ============================================================ legacy CLI
+def main_legacy(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--claude", default=shutil.which("claude") or "claude", help="Path to the claude CLI.")
     p.add_argument("--push", metavar="URL", help="Synergia API base URL, e.g. https://synergia.example:8443")
     p.add_argument("--write", metavar="PATH", help="Write the observation JSON to this file.")
     p.add_argument("--timeout", type=int, default=90)
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if args.push and not args.push.startswith(("https://", "http://127.0.0.1", "http://localhost")):
         print("Refusing plaintext push to a non-loopback URL; use https://.", file=sys.stderr)
         return 2
@@ -220,6 +664,13 @@ def main():
         print(f"Synergia quota agent: {exc}", file=sys.stderr)
         return 1
     return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv and argv[0] in COMMANDS:
+        return main_enrolled(argv)
+    return main_legacy(argv)
 
 
 if __name__ == "__main__":

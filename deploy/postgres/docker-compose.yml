@@ -1,0 +1,26 @@
+# Synergia CLI enrollment database (PostgreSQL 16), loopback only.
+# Separate from the telemetry stack and from any other database on the host.
+#   cp .env.example .env && chmod 600 .env   # then set POSTGRES_PASSWORD
+#   docker compose up -d
+name: synergia-db
+services:
+  postgres:
+    image: postgres:16
+    container_name: synergia-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: synergia
+      POSTGRES_USER: synergia
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - synergia-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U synergia -d synergia"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+volumes:
+  synergia-pgdata:

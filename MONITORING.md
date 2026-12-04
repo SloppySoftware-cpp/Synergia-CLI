@@ -105,6 +105,133 @@ The quota agent runs that command on each workstation and pushes only whiteliste
 Do not set `SYNERGIA_PORT`/`SYNERGIA_HOST` in the shared env file: the pre-existing `synergia-live`
 pilot reads the same file and would take port 8000 from the API.
 
+## Organization-wide enrollment (Phase 3)
+
+Each employee enrolls their own computer with a single-use invitation. Nothing on an employee
+machine holds an admin or viewer key, and nothing an employee machine sends is trusted as proof of
+identity: the per-employee credential decides who a report belongs to, and the email, organization
+and account UUID inside it are only compared against the enrollment.
+
+```
+Employee computer                                   Synergia server (192.168.70.32)
+  Claude Code --OTLP/JSON + Bearer syn_rep_-->  ┐
+  synergia agent --quota report + Bearer----->  ├─ Ingestion gateway  127.0.0.1:8787 (TLS when exposed)
+  installer --enroll (single-use syn_enr_)--->  ┘     | verify identity, strip email
+                                                      ├─> OTel Collector 127.0.0.1:4318 -> Prometheus
+                                                      └─> PostgreSQL 127.0.0.1:5433 <- Synergia API 127.0.0.1:8000
+                                                                                         <- frontend 127.0.0.1:5186
+```
+
+| Component | Unit / container | Bind |
+|---|---|---|
+| Ingestion gateway (`backend/app/gateway.py`) | `synergia-gateway.service` | 127.0.0.1:8787 |
+| Synergia API (admin, reads, alerts) | `synergia-api.service` | 127.0.0.1:8000 |
+| PostgreSQL 16 | `synergia-postgres` (`deploy/postgres/`) | 127.0.0.1:5433 |
+| Collector, Prometheus, Grafana | `telemetry/` compose | loopback (unchanged) |
+
+Only the gateway is meant for employee machines. Its routes are enroll, quota, metrics, status,
+rotate, deactivate and the installer downloads; it serves no reads, docs or admin routes.
+Prometheus, Grafana administration, the API and PostgreSQL stay private.
+
+### Credentials
+
+- Enrollment token `syn_enr_...`: single use, 24 h, issued once to the admin who registers the
+  employee (or regenerates the invitation). Regenerating revokes the previous one.
+- Reporter credential `syn_rep_...`: issued only in exchange for an enrollment token, bound to one
+  employee, 180 days, rotatable (`/ingest/v1/rotate`, 10-minute grace) and revocable
+  (admin revoke, offboarding, or the employee's `uninstall`).
+- Both are stored server-side only as HMAC-SHA256 with `SYNERGIA_SECRET_PEPPER`. On the employee
+  computer the credential is in a file readable only by that user.
+- The Claude account UUID is bound on the first verified telemetry and cannot be claimed by a
+  second employee. Mismatched email, organization or UUID is rejected (403) and audited.
+- With `SYNERGIA_ENV=production`, legacy reporter keys not bound to an email are refused.
+
+### Configuration and secrets
+
+Secrets live in `~/.config/synergia/backend.env` (mode 600, not in git), loaded only by
+`synergia-api` and `synergia-gateway`:
+
+```
+SYNERGIA_ENV=production
+SYNERGIA_DATABASE_URL=postgresql://synergia:...@127.0.0.1:5433/synergia
+SYNERGIA_SECRET_PEPPER=...            # long random; changing it invalidates every credential
+SYNERGIA_ORG_ID=...                   # Claude organization UUID; enrollment from other orgs is refused
+SYNERGIA_ALLOWED_EMAIL_DOMAINS=...    # optional
+SYNERGIA_PUBLIC_INGEST_URL=http://127.0.0.1:8787   # the URL employees use (https://... in production)
+SYNERGIA_GATEWAY_INTERNAL_URL=http://127.0.0.1:8787
+SYNERGIA_COLLECTOR_OTLP_URL=http://127.0.0.1:4318
+SYNERGIA_QUOTA_RETENTION_DAYS=90
+```
+
+> **Do not put `SYNERGIA_PORT` or `SYNERGIA_HOST` in the shared `synergia.env`.** Several units
+> read that file; a shared port/host value is what previously made services collide. The gateway's
+> bind is set only in its unit file (`SYNERGIA_GATEWAY_HOST`, `SYNERGIA_GATEWAY_PORT`).
+
+PostgreSQL: `cd deploy/postgres && cp .env.example .env` (set the password, `chmod 600 .env`)
+`&& docker compose up -d`. On first start the API imports the old JSON store once.
+
+```bash
+cp deploy/synergia-gateway.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now synergia-gateway
+systemctl --user restart synergia-api
+```
+
+### Network path
+
+**Pilot (current): SSH tunnel.** No approved TLS certificate or DNS name exists yet, so the
+gateway stays on loopback and each employee forwards it over SSH with their own account:
+
+```bash
+ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 SSH_USER@192.168.70.32
+```
+
+For employees without a shell account, create a restricted tunnel-only user
+(`PermitOpen 127.0.0.1:8787`, `ForceCommand /bin/false`, `AllowTcpForwarding local`); this needs
+server-admin approval. No ingestion port is opened on the LAN and the firewall is not changed.
+
+**Production: TLS.** With a certificate from the approved internal CA, uncomment in
+`synergia-gateway.service`:
+
+```
+Environment=SYNERGIA_GATEWAY_HOST=0.0.0.0
+Environment=SYNERGIA_GATEWAY_TLS_CERT=/etc/synergia/tls/gateway.crt
+Environment=SYNERGIA_GATEWAY_TLS_KEY=/etc/synergia/tls/gateway.key
+```
+
+set `SYNERGIA_PUBLIC_INGEST_URL=https://synergia-ingest.<internal-domain>:8787`, add a DNS record
+and a firewall rule allowing 8787/tcp from employee subnets only. The gateway refuses a non-loopback
+bind without TLS. Employees with a private CA pass `--ca-file` / `-CaFile` to the installer.
+Alternatively terminate TLS in an existing reverse proxy and keep the gateway on loopback.
+
+### Alerts
+
+Evaluated every 60 s in the API process (`SYNERGIA_ALERTS=1`, default). Configure in
+**Settings → Alerts** or `PUT /api/alerts/config`:
+
+- Five-hour and weekly thresholds (default 80, 90, 100%), one alert per threshold per reset window.
+- Stale quota reports (default 60 min), missing telemetry after enrollment (default 48 h), repeated
+  rejected reports. Cooldown default 6 h.
+- Delivery: ntfy (`SYNERGIA_NOTIFY_TOKEN` for a protected topic) or a webhook. Messages are
+  aggregate by default ("2 employees above 90% weekly"). Messages naming employees are allowed
+  only when the channel is marked private (`private_channel_confirmed`).
+- Grafana alerting can be used instead for consumption metrics; quota alerts come from Synergia
+  because quota is not in Prometheus.
+
+### Retention and history
+
+Quota observations are stored per report (`quota_points`) and pruned after
+`SYNERGIA_QUOTA_RETENTION_DAYS` (90). The audit log is kept 365 days. Offboarding can keep or purge
+an employee's history. Limits are personal to each subscription seat; the dashboard never suggests
+that one employee's unused quota can be used by another.
+
+### Verification status
+
+- Automated: `backend/test_api.py` (34), `backend/test_enrollment.py` (93, SQLite and PostgreSQL),
+  `telemetry/setup/tests/test_installer_e2e.py` (26, synthetic Claude CLI, two synthetic employees).
+- Not yet verified: a real employee enrollment through the gateway, a second real account,
+  `install.ps1` on real Windows (parse-checked only), `install.sh` on real macOS, TLS with the
+  approved CA, and a host reboot.
+
 ## Go / no-go
 
 - **GO** for consumption monitoring: verified end-to-end on Team (tokens, cost

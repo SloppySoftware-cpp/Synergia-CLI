@@ -46,6 +46,59 @@ class Settings:
         except ValueError:
             self.quota_stale_seconds = 1800
 
+        # --- Phase 3: enrollment, database, gateway, alerts ---
+        self.env = os.environ.get("SYNERGIA_ENV", "development").strip().lower()
+        self.production = self.env == "production"
+        self.database_url = os.environ.get("SYNERGIA_DATABASE_URL", "").strip() or (
+            "sqlite:///" + str(self.data_dir / "synergia.db")
+        )
+        self.secret_pepper = self._pepper()
+        self.org_id = os.environ.get("SYNERGIA_ORG_ID", "").strip()
+        self.allowed_email_domains = [d.lower().lstrip("@") for d in _split(
+            os.environ.get("SYNERGIA_ALLOWED_EMAIL_DOMAINS", ""))]
+        self.invite_ttl_hours = self._int("SYNERGIA_INVITE_TTL_HOURS", 24, 1, 168)
+        self.credential_ttl_days = self._int("SYNERGIA_CREDENTIAL_TTL_DAYS", 180, 1, 730)
+        self.quota_retention_days = self._int("SYNERGIA_QUOTA_RETENTION_DAYS", 90, 1, 3650)
+        self.audit_retention_days = self._int("SYNERGIA_AUDIT_RETENTION_DAYS", 365, 30, 3650)
+        # URL employees' machines use to reach the ingestion gateway. In the
+        # SSH-tunnel pilot this is the client-side end of the tunnel.
+        self.public_ingest_url = os.environ.get(
+            "SYNERGIA_PUBLIC_INGEST_URL", "http://127.0.0.1:8787").rstrip("/")
+        self.gateway_internal_url = os.environ.get(
+            "SYNERGIA_GATEWAY_INTERNAL_URL", "http://127.0.0.1:8787").rstrip("/")
+        self.collector_otlp_url = os.environ.get(
+            "SYNERGIA_COLLECTOR_OTLP_URL", "http://127.0.0.1:4318").rstrip("/")
+        self.ntfy_token = os.environ.get("SYNERGIA_NOTIFY_TOKEN", "").strip()
+        self.alerts_enabled = os.environ.get("SYNERGIA_ALERTS", "1") != "0"
+        self.trust_proxy = os.environ.get("SYNERGIA_TRUST_PROXY", "0") == "1"
+
+    def _pepper(self) -> str:
+        val = os.environ.get("SYNERGIA_SECRET_PEPPER", "").strip()
+        if val:
+            return val
+        if self.production:
+            raise RuntimeError("SYNERGIA_SECRET_PEPPER must be set when SYNERGIA_ENV=production.")
+        # Development: a random pepper persisted next to the data, mode 600.
+        path = self.data_dir / ".pepper"
+        try:
+            if path.exists():
+                return path.read_text().strip()
+            import secrets
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            value = secrets.token_urlsafe(32)
+            path.write_text(value)
+            path.chmod(0o600)
+            return value
+        except OSError:
+            return "development-only-pepper"
+
+    @staticmethod
+    def _int(name: str, default: int, lo: int, hi: int) -> int:
+        try:
+            return min(hi, max(lo, int(os.environ.get(name, str(default)))))
+        except ValueError:
+            return default
+
     @staticmethod
     def _parse_reporter_keys(raw: str) -> dict[str, str]:
         keys: dict[str, str] = {}
