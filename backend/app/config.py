@@ -33,6 +33,28 @@ class Settings:
         except ValueError:
             self.port = 8000
         self.api_keys = self._parse_keys(os.environ.get("SYNERGIA_API_KEYS", ""))
+        # Ingest-only keys for the quota agent, kept separate from admin/viewer
+        # keys. Format: "key=email,key2=email2" binds a key to one account;
+        # a bare "key" may report any account (admin use only).
+        self.reporter_keys = self._parse_reporter_keys(
+            os.environ.get("SYNERGIA_REPORTER_KEYS", "")
+        )
+        try:
+            self.quota_stale_seconds = max(
+                60, int(os.environ.get("SYNERGIA_QUOTA_STALE_SECONDS", "1800"))
+            )
+        except ValueError:
+            self.quota_stale_seconds = 1800
+
+    @staticmethod
+    def _parse_reporter_keys(raw: str) -> dict[str, str]:
+        keys: dict[str, str] = {}
+        for item in _split(raw):
+            key, _, email = item.partition("=")
+            key = key.strip()
+            if key:
+                keys[key] = email.strip().lower()
+        return keys
 
     @staticmethod
     def _parse_keys(raw: str) -> dict[str, str]:

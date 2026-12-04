@@ -16,9 +16,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from . import __version__
-from .auth import require_role
+from .auth import require_ingest, require_role
 from .config import settings
-from .models import AddResource, EnrollUser
+from .models import AddResource, EnrollUser, QuotaObservation
 from .prometheus import PrometheusClient, PrometheusError, build_selector, scalar
 from .store import Store
 
@@ -378,3 +378,156 @@ async def list_resources(_=viewer):
 @app.post("/api/resources", status_code=201)
 async def add_resource(body: AddResource, _=admin):
     return store.add_resource(body.model_dump())
+
+
+# ---------- actual subscription quota (quota agent) ----------
+_LIMIT_LABELS = {"session": "5-hour session", "weekly_all": "Weekly (all models)"}
+_LIMIT_ORDER = {"session": 0, "weekly_all": 1}
+
+
+def _mask_email(email: str) -> str:
+    local, _, domain = (email or "").partition("@")
+    return f"{local[:2]}***@{domain}" if domain else "***"
+
+
+def _limit_label(kind: str) -> str:
+    if kind in _LIMIT_LABELS:
+        return _LIMIT_LABELS[kind]
+    if kind.startswith("weekly_"):
+        return "Weekly (" + kind[len("weekly_"):].replace("_", " ") + ")"
+    return kind.replace("_", " ")
+
+
+@app.post("/api/quota/observations", status_code=201)
+async def ingest_quota(body: QuotaObservation, who=Depends(require_ingest())):
+    """Accept an ACTUAL quota observation from the quota agent."""
+    now = int(time.time())
+    if body.observed_at > now + 300 or body.observed_at < now - 86400:
+        raise HTTPException(status_code=400, detail="observed_at must be within the last 24 hours.")
+    if who["bound_email"] and who["bound_email"] != body.subject.email:
+        raise HTTPException(status_code=403, detail="This reporter key is bound to a different account.")
+    stored = store.add_quota_observation(body.model_dump(by_alias=True), who["role"])
+    log.info("Quota observation accepted (%s limits, via %s).", len(body.limits), who["role"])
+    return {"accepted": True, "observed_at": stored["observed_at"]}
+
+
+@app.get("/api/quota")
+async def quota(_=viewer):
+    """Actual subscription limits per account, as last reported by Claude Code /usage.
+
+    Never estimated. A limit is `current` only while its report is fresh and its
+    reset time has not passed; after a reset the old percent is withheld (null).
+    """
+    now = int(time.time())
+    stale_after = settings.quota_stale_seconds
+    by_email = {(u.get("email") or "").lower(): u for u in store.list_users() if u.get("email")}
+    accounts = []
+    for email, entry in store.quota_entries().items():
+        latest = entry.get("latest") or {}
+        observed = latest.get("observed_at")
+        age = now - observed if isinstance(observed, int) else None
+        fresh = age is not None and age <= stale_after
+        user = by_email.get(email, {})
+        limits = []
+        for lim in sorted(latest.get("limits") or [], key=lambda l: (_LIMIT_ORDER.get(l.get("kind"), 9), l.get("kind", ""))):
+            reset = lim.get("resets_at")
+            if isinstance(reset, int) and reset <= now:
+                state = "reset_since_observation"
+            elif not fresh:
+                state = "stale"
+            else:
+                state = "current"
+            used = None if state == "reset_since_observation" else lim.get("percent")
+            limits.append({
+                "kind": lim.get("kind"),
+                "label": _limit_label(lim.get("kind", "")),
+                "group": lim.get("group"),
+                "percent_used": used,
+                "percent_remaining": None if used is None else round(100 - used, 1),
+                "last_reported_percent": lim.get("percent"),
+                "resets_at": reset,
+                "severity": lim.get("severity"),
+                "is_active": lim.get("is_active"),
+                "state": state,
+            })
+        subject = latest.get("subject") or {}
+        accounts.append({
+            "label": user.get("label") or "",
+            "team": user.get("team") or "",
+            "account_uuid": user.get("account_uuid") or None,
+            "email_masked": _mask_email(email),
+            "org_name": subject.get("org_name") or "",
+            "subscription_type": subject.get("subscription_type") or "",
+            "observed_at": observed,
+            "age_seconds": age,
+            "freshness": "fresh" if fresh else "stale",
+            "limits": limits,
+            "extra_usage": latest.get("extra_usage") or {},
+            "history": (entry.get("history") or [])[-96:],
+        })
+    accounts.sort(key=lambda a: max([l["percent_used"] or 0 for l in a["limits"]] or [0]), reverse=True)
+    return {
+        "basis": "actual_subscription_quota",
+        "source": "claude_code_usage_report",
+        "note": "Reported by each user's own Claude Code (/usage, experimental interface). Not an estimate.",
+        "stale_after_seconds": stale_after,
+        "accounts": accounts,
+        "count": len(accounts),
+    }
+
+
+# ---------- observed consumption in rolling windows (OTel, NOT quota) ----------
+_WINDOWS = ("5h", "7d")
+
+
+def _window_delta(metric: str, sel: str, window: str) -> str:
+    """Per-series consumption inside a rolling window.
+
+    last value now minus last value at the window start; a series born inside
+    the window has no start value and counts in full (increase() would drop it).
+    """
+    now_v = f"last_over_time({metric}{sel}[{window}])"
+    start_v = f"last_over_time({metric}{sel}[{LOOKBACK}] offset {window})"
+    return f"clamp_min((({now_v}) - ({start_v})) or ({now_v}), 0)"
+
+
+@app.get("/api/usage/windows")
+async def usage_windows(
+    _=viewer,
+    user: str | None = Query(None),
+    team: str | None = Query(None),
+):
+    """Observed token consumption and estimated cost over rolling 5h / 7d windows.
+
+    This is OpenTelemetry consumption, NOT subscription quota. Users with
+    telemetry in the retention window but no activity in a window show 0.
+    """
+    prom = app.state.prom
+    sel = build_selector(filters_from(user, None, team))
+    umap = store.user_map()
+    known = set()
+    for s in await q(prom, f"count by (user_account_uuid)({lot('claude_code_session_count', sel)})"):
+        if s["metric"].get("user_account_uuid"):
+            known.add(s["metric"]["user_account_uuid"])
+    rows = {u: {"account_uuid": u, "label": umap.get(u, {}).get("label") or "",
+                "team": umap.get(u, {}).get("team") or ""} for u in known}
+    org = {}
+    for w in _WINDOWS:
+        for metric, field in (("claude_code_token_usage", "tokens"), ("claude_code_cost_usage", "cost_usd")):
+            expr = _window_delta(metric, sel, w)
+            for r in rows.values():
+                r[f"{field}_{w}"] = 0.0
+            for s in await q(prom, f"sum by (user_account_uuid)({expr})"):
+                uuid = s["metric"].get("user_account_uuid")
+                if uuid in rows:
+                    rows[uuid][f"{field}_{w}"] = _num(float(s["value"][1]))
+            # Org total = sum of known users: 0 when they were idle, Unknown when no telemetry at all.
+            org[f"{field}_{w}"] = _num(sum(r[f"{field}_{w}"] for r in rows.values())) if known else None
+    users_out = sorted(rows.values(), key=lambda r: r.get("tokens_7d") or 0, reverse=True)
+    return {
+        "basis": "observed_consumption_not_quota",
+        "note": "Rolling-window token consumption from OpenTelemetry. Not subscription quota.",
+        "windows": list(_WINDOWS),
+        "org": org,
+        "users": users_out,
+    }

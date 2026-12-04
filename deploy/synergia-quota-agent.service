@@ -1,0 +1,13 @@
+[Unit]
+Description=Synergia quota agent: report actual Claude subscription limits (Claude Code /usage)
+After=network-online.target synergia-api.service
+
+[Service]
+Type=oneshot
+# Only the ingest-only reporter key; the admin/viewer keys are not exposed here.
+EnvironmentFile=%h/.config/synergia/quota-agent.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=%h
+ExecStart=/usr/bin/python3 %h/Synergia-CLI/telemetry/setup/synergia-quota-agent.py --push http://127.0.0.1:8000
+TimeoutStartSec=180
+Nice=10

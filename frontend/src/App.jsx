@@ -8,7 +8,7 @@ const PRIVATE_ORIGIN =
   ["127.0.0.1", "localhost"].includes(location.hostname);
 
 const REFRESH_MS = 20000;
-const TABS = ["Overview", "Users", "Enrollment", "Resources", "Settings"];
+const TABS = ["Overview", "Limits", "Users", "Enrollment", "Resources", "Settings"];
 
 const DEMO = {
   banner: true,
@@ -32,11 +32,73 @@ const DEMO = {
     { account_uuid: "demo-aef0", label: "A. Rao", team: "DigitalX", enrolled: true, has_telemetry: true },
     { account_uuid: "demo-9f3a", label: "", team: "", enrolled: false, has_telemetry: true },
   ],
+  // Synthetic. Shapes match /api/quota and /api/usage/windows.
+  quotaActual: {
+    basis: "actual_subscription_quota", stale_after_seconds: 1800,
+    accounts: [
+      { label: "A. Rao", team: "DigitalX", email_masked: "ar***@example.com", subscription_type: "team",
+        observed_at: Math.floor(Date.now() / 1000) - 240, age_seconds: 240, freshness: "fresh",
+        extra_usage: { is_enabled: false },
+        limits: [
+          { kind: "session", label: "5-hour session", percent_used: 64, percent_remaining: 36, resets_at: Math.floor(Date.now() / 1000) + 7200, state: "current", severity: "normal" },
+          { kind: "weekly_all", label: "Weekly (all models)", percent_used: 38, percent_remaining: 62, resets_at: Math.floor(Date.now() / 1000) + 3 * 86400, state: "current", severity: "normal" },
+        ] },
+      { label: "M. Khan", team: "Industrial Webs", email_masked: "mk***@example.com", subscription_type: "team",
+        observed_at: Math.floor(Date.now() / 1000) - 9000, age_seconds: 9000, freshness: "stale",
+        extra_usage: { is_enabled: false },
+        limits: [
+          { kind: "session", label: "5-hour session", percent_used: null, percent_remaining: null, last_reported_percent: 88, resets_at: Math.floor(Date.now() / 1000) - 600, state: "reset_since_observation" },
+          { kind: "weekly_all", label: "Weekly (all models)", percent_used: 71, percent_remaining: 29, resets_at: Math.floor(Date.now() / 1000) + 2 * 86400, state: "stale" },
+        ] },
+    ],
+  },
+  windows: {
+    basis: "observed_consumption_not_quota",
+    org: { tokens_5h: 610000, cost_usd_5h: 9.4, tokens_7d: 8790000, cost_usd_7d: 133.4 },
+    users: [
+      { account_uuid: "demo-aef0", label: "A. Rao", team: "DigitalX", tokens_5h: 420000, cost_usd_5h: 6.3, tokens_7d: 5160000, cost_usd_7d: 78.3 },
+      { account_uuid: "demo-1b2c", label: "M. Khan", team: "Industrial Webs", tokens_5h: 190000, cost_usd_5h: 3.1, tokens_7d: 3630000, cost_usd_7d: 55.1 },
+    ],
+  },
   resources: [{ name: "dev-pool-01", ssh_alias: "dev-pool", owner: "Shared", team: "DigitalX", notes: "demo" }],
 };
 
 function classNames(...c) {
   return c.filter(Boolean).join(" ");
+}
+
+// Always hand array operations a real array. A non-array (object, null, an
+// error payload) becomes [] so .map/.filter/.sort never throw; callers still
+// tell Unknown (null fields) from zero via fmt.*.
+function asArray(v) {
+  return Array.isArray(v) ? v : [];
+}
+
+// A single panel failing must not blank the whole dashboard.
+class ErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+  componentDidCatch(error, info) {
+    console.error("Synergia panel error:", error, info);
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="bg-panel border border-[#e5868a] rounded-xl p-5 text-sm">
+          <div className="text-[#e5868a] font-semibold mb-1">This panel hit an error</div>
+          <div className="text-muted break-words">{String(this.state.error?.message || this.state.error)}</div>
+          <button onClick={() => this.setState({ error: null })}
+            className="mt-3 border border-line rounded px-3 py-1 text-xs">Retry</button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 function Tile({ label, value, sub }) {
@@ -88,28 +150,65 @@ export default function App() {
   const [conn, setConn] = useState({ ok: null, at: null, msg: "" });
   const [data, setData] = useState({});
   const [loading, setLoading] = useState(false);
+  const [problems, setProblems] = useState([]);
 
   const live = PRIVATE_ORIGIN && !demo;
 
   const load = useCallback(async () => {
     if (!live) {
+      setProblems([]);
       setData({
-        summary: DEMO.summary, models: DEMO.models, usageUsers: DEMO.usageUsers,
-        users: DEMO.users, resources: DEMO.resources,
+        source: "demo",
+        summary: DEMO.summary,
+        models: asArray(DEMO.models),
+        usageUsers: asArray(DEMO.usageUsers),
+        users: asArray(DEMO.users),
+        resources: asArray(DEMO.resources),
         quota: { available: false, windows: { five_hour: null, seven_day: null } },
+        quotaActual: DEMO.quotaActual,
+        windows: DEMO.windows,
       });
       setConn({ ok: null, at: Date.now(), msg: "Demo mode" });
       return;
     }
     setLoading(true);
     try {
+      // Never let synthetic demo data linger on screen once live mode is on.
+      setData((d) => (d.source === "demo" ? {} : d));
       const health = await api.health();
-      const [summary, models, usageUsers, users, resources, quota] = await Promise.all([
+      const [summary, models, usageUsers, users, resources, quota, quotaActual, windows] = await Promise.all([
         api.summary(), api.models(), api.usageUsers(), api.users(), api.resources(), api.quota(),
+        api.quotaActual(), api.windows(),
       ]);
-      setData({ summary, models, usageUsers: usageUsers.users, users: users.users, resources: resources.resources, quota });
+      // Unwrap each envelope ({models:[...]}, {users:[...]}, ...) to what the
+      // views expect. A malformed envelope is recorded and shown, not hidden;
+      // its view degrades to empty instead of crashing the dashboard.
+      const bad = [];
+      const arr = (resp, key, name) => {
+        if (resp && Array.isArray(resp[key])) return resp[key];
+        bad.push(name);
+        return [];
+      };
+      const obj = (resp, name) => {
+        if (resp && typeof resp === "object" && !Array.isArray(resp)) return resp;
+        bad.push(name);
+        return null;
+      };
+      setData({
+        source: "live",
+        summary: obj(summary, "usage/summary"),
+        models: arr(models, "models", "usage/models"),
+        usageUsers: arr(usageUsers, "users", "usage/users"),
+        users: arr(users, "users", "users"),
+        resources: arr(resources, "resources", "resources"),
+        quota: obj(quota, "usage/quota"),
+        quotaActual: obj(quotaActual, "quota") && Array.isArray(quotaActual.accounts) ? quotaActual : (bad.push("quota"), null),
+        windows: obj(windows, "usage/windows") && Array.isArray(windows.users) ? windows : (bad.includes("usage/windows") || bad.push("usage/windows"), null),
+      });
+      setProblems(bad);
       setConn({ ok: true, at: Date.now(), msg: health.prometheus_reachable ? "Live" : "API up, Prometheus unreachable" });
     } catch (e) {
+      setProblems([]);
       setConn({ ok: false, at: Date.now(), msg: e.message });
     } finally {
       setLoading(false);
@@ -146,6 +245,12 @@ export default function App() {
           Demo mode — synthetic data, not live usage. Add an API key in Settings to go live.
         </Banner>
       )}
+      {live && problems.length > 0 && (
+        <Banner tone="warn">
+          Unexpected API response shape from: {problems.join(", ")}. Those panels show no data
+          (not zero) until the API response is fixed.
+        </Banner>
+      )}
 
       <nav className="flex gap-1 mt-4 flex-wrap">
         {TABS.map((t) => (
@@ -158,16 +263,20 @@ export default function App() {
       </nav>
 
       <main className="mt-5 space-y-5">
-        {tab === "Overview" && <Overview data={data} />}
-        {tab === "Users" && <Users data={data} live={live} onChange={load} />}
-        {tab === "Enrollment" && <Enrollment data={data} live={live} onChange={load} />}
-        {tab === "Resources" && <Resources data={data} live={live} onChange={load} />}
-        {tab === "Settings" && <Settings demo={demo} setDemo={setDemo} reload={load} />}
+        <ErrorBoundary key={tab}>
+          {tab === "Overview" && <Overview data={data} />}
+          {tab === "Limits" && <Limits data={data} />}
+          {tab === "Users" && <Users data={data} live={live} onChange={load} />}
+          {tab === "Enrollment" && <Enrollment data={data} live={live} onChange={load} />}
+          {tab === "Resources" && <Resources data={data} live={live} onChange={load} />}
+          {tab === "Settings" && <Settings demo={demo} setDemo={setDemo} reload={load} />}
+        </ErrorBoundary>
       </main>
 
       <footer className="text-muted text-xs mt-10 border-t border-line pt-4">
-        Observed consumption and estimated cost only. Subscription quota is separate and Unknown on Team plans.
-        No prompts, responses, or credentials are collected.
+        Token counts and cost are observed consumption and list-price estimates. Subscription limits on the
+        Limits tab are actual values reported by each user's Claude Code, shown separately. No prompts, responses,
+        or credentials are collected.
       </footer>
     </div>
   );
@@ -199,7 +308,7 @@ function Overview({ data }) {
     label: k, value: s.tokens?.[k] ?? 0, display: fmt.num(s.tokens?.[k]),
   }));
   const tokenMax = Math.max(...tokenRows.map((r) => r.value), 1);
-  const modelMax = Math.max(...(data.models || []).map((m) => m.total_tokens || 0), 1);
+  const modelMax = Math.max(...asArray(data.models).map((m) => m.total_tokens || 0), 1);
   return (
     <>
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
@@ -211,7 +320,7 @@ function Overview({ data }) {
       <div className="grid md:grid-cols-2 gap-5">
         <Panel title="Tokens by type"><Bars rows={tokenRows} max={tokenMax} /></Panel>
         <Panel title="Tokens by model" right={<span className="text-muted text-xs">deep charts in Grafana</span>}>
-          <Bars color="bg-[#8ab4f8]" rows={(data.models || []).map((m) => ({
+          <Bars color="bg-[#8ab4f8]" rows={asArray(data.models).map((m) => ({
             label: m.model, value: m.total_tokens || 0, display: `${fmt.num(m.total_tokens)} · ${fmt.usd(m.estimated_cost_usd)}`,
           }))} max={modelMax} />
         </Panel>
@@ -224,10 +333,10 @@ function Users({ data, live, onChange }) {
   const [sort, setSort] = useState("total_tokens");
   const [search, setSearch] = useState("");
   const rows = useMemo(() => {
-    let r = [...(data.usageUsers || [])];
+    let r = [...asArray(data.usageUsers)];
     if (search) {
       const q = search.toLowerCase();
-      r = r.filter((u) => (u.label || "").toLowerCase().includes(q) || u.account_uuid.toLowerCase().includes(q) || (u.team || "").toLowerCase().includes(q));
+      r = r.filter((u) => (u.label || "").toLowerCase().includes(q) || (u.account_uuid || "").toLowerCase().includes(q) || (u.team || "").toLowerCase().includes(q));
     }
     r.sort((a, b) => (b[sort] || 0) - (a[sort] || 0));
     return r;
@@ -265,7 +374,7 @@ function Users({ data, live, onChange }) {
           <tbody>
             {rows.map((u) => (
               <tr key={u.account_uuid} className="border-b border-line/50">
-                <td className="py-2 pr-3">{u.label || <span className="text-muted">{u.account_uuid.slice(0, 12)}…</span>}</td>
+                <td className="py-2 pr-3">{u.label || <span className="text-muted">{(u.account_uuid || "").slice(0, 12)}…</span>}</td>
                 <td className="pr-3 text-muted">{u.team || "—"}</td>
                 <td className="pr-3 text-right">{fmt.num(u.total_tokens)}</td>
                 <td className="pr-3 text-right text-muted text-xs">
@@ -291,7 +400,7 @@ function Users({ data, live, onChange }) {
 function Enrollment({ data, live, onChange }) {
   const [form, setForm] = useState({ account_uuid: "", label: "", team: "", email: "" });
   const [msg, setMsg] = useState("");
-  const enrolled = (data.users || []).filter((u) => u.enrolled);
+  const enrolled = asArray(data.users).filter((u) => u.enrolled);
 
   async function submit(e) {
     e.preventDefault();
@@ -353,9 +462,9 @@ function Resources({ data, live, onChange }) {
   return (
     <div className="space-y-5">
       <Panel title="Registered compute">
-        {(data.resources || []).length === 0 ? <Empty>No resources registered.</Empty> : (
+        {asArray(data.resources).length === 0 ? <Empty>No resources registered.</Empty> : (
           <div className="grid md:grid-cols-2 gap-3">
-            {data.resources.map((r) => (
+            {asArray(data.resources).map((r) => (
               <div key={r.name} className="border border-line rounded-lg p-4">
                 <div className="flex items-center justify-between">
                   <div className="font-semibold">{r.name}</div>
@@ -406,7 +515,7 @@ function Settings({ demo, setDemo, reload }) {
     <Panel title="Settings & monitoring configuration">
       {!PRIVATE_ORIGIN && <Banner tone="warn">This origin is LAN preview: live settings are disabled and the app stays in demo mode.</Banner>}
       <div className="grid md:grid-cols-2 gap-4 mt-2">
-        <label className="text-sm"><span className="text-muted text-xs">API base URL</span>
+        <label className="text-sm"><span className="text-muted text-xs">API server URL (e.g. http://127.0.0.1:8000; with or without /api)</span>
           <input value={base} onChange={(e) => setBase(e.target.value)} disabled={!PRIVATE_ORIGIN}
             className="w-full bg-[#0d1726] border border-line rounded px-3 py-2 mt-1 disabled:opacity-50" /></label>
         <label className="text-sm"><span className="text-muted text-xs">API key (X-API-Key)</span>
@@ -429,6 +538,116 @@ function Settings({ demo, setDemo, reload }) {
         Claude session. For employees' live data, reach this page over the SSH tunnel or authenticated HTTPS.
       </p>
     </Panel>
+  );
+}
+
+const STATE_NOTE = {
+  current: null,
+  stale: "stale report",
+  reset_since_observation: "reset since last report",
+};
+
+function LimitBar({ lim }) {
+  const used = lim.percent_used;
+  const tone = used === null || used === undefined ? "bg-line"
+    : used >= 90 ? "bg-[#f28b82]" : used >= 75 ? "bg-[#e5b76d]" : "bg-accent";
+  return (
+    <div className="mb-3">
+      <div className="flex justify-between text-sm">
+        <span>{lim.label}</span>
+        <span className="text-muted">
+          {used === null || used === undefined
+            ? "Unknown"
+            : `${fmt.pct(used)} used · ${fmt.pct(lim.percent_remaining)} left`}
+        </span>
+      </div>
+      <div className="h-2 rounded bg-[#1c2a26] mt-1 overflow-hidden">
+        <div className={classNames("h-full", tone, lim.state !== "current" && "opacity-50")}
+             style={{ width: `${Math.min(100, Math.max(0, used ?? 0))}%` }} />
+      </div>
+      <div className="text-muted text-xs mt-1">
+        Resets {fmt.time(lim.resets_at)}
+        {STATE_NOTE[lim.state] && <span className="text-[#e5b76d]"> · {STATE_NOTE[lim.state]}</span>}
+        {lim.state === "reset_since_observation" && lim.last_reported_percent != null &&
+          <span> (was {fmt.pct(lim.last_reported_percent)})</span>}
+      </div>
+    </div>
+  );
+}
+
+function Limits({ data }) {
+  const qa = data.quotaActual;
+  const w = data.windows;
+  const accounts = asArray(qa?.accounts);
+  return (
+    <>
+      <Panel title={data.source === "demo" ? "Subscription limits (DEMO: synthetic values)" : "Subscription limits (actual)"}
+             right={<span className="text-muted text-xs">source: Claude Code /usage (experimental)</span>}>
+        {!qa ? <Empty>Waiting for data…</Empty> : accounts.length === 0 ? (
+          <Empty>No reports yet. Install the quota agent on each workstation (see MONITORING.md).</Empty>
+        ) : (
+          <div className="grid md:grid-cols-2 gap-4">
+            {accounts.map((a, i) => (
+              <div key={a.email_masked + i} className="border border-line rounded p-4">
+                <div className="flex justify-between items-start mb-3">
+                  <div>
+                    <div className="font-semibold">{a.label || a.email_masked}</div>
+                    <div className="text-muted text-xs">
+                      {[a.team, a.label ? a.email_masked : null, a.subscription_type].filter(Boolean).join(" · ")}
+                    </div>
+                  </div>
+                  <span className={classNames("text-xs px-2 py-0.5 rounded border",
+                    a.freshness === "fresh" ? "border-accent text-accent" : "border-[#e5b76d] text-[#e5b76d]")}>
+                    {a.freshness === "fresh" ? "fresh" : "stale"} · {fmt.ago(a.age_seconds)}
+                  </span>
+                </div>
+                {asArray(a.limits).map((l) => <LimitBar key={l.kind} lim={l} />)}
+                {a.extra_usage?.is_enabled && (
+                  <div className="text-muted text-xs">Extra usage enabled · utilization {fmt.pct(a.extra_usage.utilization)}</div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+        <p className="text-muted text-xs mt-3">
+          Actual per-account values as last reported by the user's own Claude Code. A report older than
+          {" "}{Math.round((qa?.stale_after_seconds ?? 1800) / 60)} minutes is marked stale; a limit whose reset time
+          has passed shows Unknown until the next report.
+        </p>
+      </Panel>
+
+      <Panel title={data.source === "demo" ? "Observed consumption (DEMO: synthetic, not quota)" : "Observed consumption (OpenTelemetry, not quota)"}
+             right={<span className="text-muted text-xs">rolling windows</span>}>
+        {!w ? <Empty>Waiting for data…</Empty> : (
+          <>
+            <table className="w-full text-sm">
+              <thead className="text-muted text-xs text-left">
+                <tr><th className="py-1">User</th><th>Tokens 5h</th><th>Est. cost 5h</th><th>Tokens 7d</th><th>Est. cost 7d</th></tr>
+              </thead>
+              <tbody>
+                {asArray(w.users).map((u) => (
+                  <tr key={u.account_uuid} className="border-t border-line">
+                    <td className="py-1.5">{u.label || (typeof u.account_uuid === "string" ? u.account_uuid.slice(0, 8) + "…" : "Unknown")}</td>
+                    <td>{fmt.num(u.tokens_5h)}</td><td>{fmt.usd(u.cost_usd_5h)}</td>
+                    <td>{fmt.num(u.tokens_7d)}</td><td>{fmt.usd(u.cost_usd_7d)}</td>
+                  </tr>
+                ))}
+                <tr className="border-t border-line font-semibold">
+                  <td className="py-1.5">All users</td>
+                  <td>{fmt.num(w.org?.tokens_5h)}</td><td>{fmt.usd(w.org?.cost_usd_5h)}</td>
+                  <td>{fmt.num(w.org?.tokens_7d)}</td><td>{fmt.usd(w.org?.cost_usd_7d)}</td>
+                </tr>
+              </tbody>
+            </table>
+            <p className="text-muted text-xs mt-3">
+              Token consumption counted from telemetry over the last 5 hours and 7 days. Anthropic does not publish
+              token budgets for subscription limits, so these numbers cannot be converted into quota percentages.
+              Cost is a list-price estimate, excl. tax.
+            </p>
+          </>
+        )}
+      </Panel>
+    </>
   );
 }
 

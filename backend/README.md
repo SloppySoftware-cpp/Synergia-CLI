@@ -15,11 +15,14 @@ subscription quota, and reports missing telemetry as `null` (Unknown), never 0.
 | GET | `/api/usage/users` | viewer | Per-user consumption |
 | GET | `/api/usage/models` | viewer | Per-model consumption |
 | GET | `/api/usage/history` | viewer | Daily/weekly trend (date range) |
-| GET | `/api/usage/quota` | viewer | Subscription quota (Unknown on Team), kept separate |
+| GET | `/api/usage/quota` | viewer | Statusline snapshot quota (empty on Team; see `/api/quota`) |
+| GET | `/api/quota` | viewer | Actual 5-hour / weekly limits per account, from the quota agent |
+| GET | `/api/usage/windows` | viewer | Observed OTel tokens/cost in rolling 5h and 7d (not quota) |
 | GET | `/api/resources` | viewer | Registered compute inventory |
 | POST | `/api/users` | admin | Enrol / map an account |
 | DELETE | `/api/users/{uuid}` | admin | Remove enrollment |
 | POST | `/api/resources` | admin | Register a resource |
+| POST | `/api/quota/observations` | reporter or admin | Quota agent ingest (key bound to one email) |
 
 Filters (`user`, `model`, `team`) apply to the usage endpoints; `start`/`end`
 (ISO date) apply to `/api/usage/history`. Totals are cumulative "observed to

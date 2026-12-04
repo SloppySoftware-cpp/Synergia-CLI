@@ -20,6 +20,7 @@ class Store:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.users_path = self.dir / "users.json"
         self.resources_path = self.dir / "resources.json"
+        self.quota_path = self.dir / "quota.json"
         self._lock = threading.Lock()
 
     def _read(self, path: Path) -> list[dict]:
@@ -89,3 +90,41 @@ class Store:
             resources.append(entry)
             self._write(self.resources_path, resources)
             return entry
+
+    # --- actual subscription quota (from the quota agent) ---
+    QUOTA_HISTORY = 288  # ~3 days at a 15-minute cadence
+
+    def _read_quota(self) -> dict:
+        if not self.quota_path.exists():
+            return {}
+        try:
+            data = json.loads(self.quota_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            log.warning("Could not read quota.json; treating as empty.")
+            return {}
+
+    def add_quota_observation(self, obs: dict, submitted_by: str) -> dict:
+        """Store the latest observation per account email, plus bounded history."""
+        email = obs["subject"]["email"]
+        with self._lock:
+            data = self._read_quota()
+            entry = data.get(email) or {"history": []}
+            latest = dict(obs, received_at=int(time.time()), submitted_by=submitted_by)
+            # Ignore out-of-order observations (older than what we already hold).
+            prev = entry.get("latest")
+            if prev and prev.get("observed_at", 0) > obs["observed_at"]:
+                return prev
+            entry["latest"] = latest
+            point = {"observed_at": obs["observed_at"],
+                     "limits": [{"kind": l["kind"], "percent": l["percent"], "resets_at": l.get("resets_at")}
+                                for l in obs["limits"]]}
+            entry["history"] = (entry.get("history") or [])[-(self.QUOTA_HISTORY - 1):] + [point]
+            data[email] = entry
+            tmp = self.quota_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(self.quota_path)
+            return latest
+
+    def quota_entries(self) -> dict:
+        return self._read_quota()
