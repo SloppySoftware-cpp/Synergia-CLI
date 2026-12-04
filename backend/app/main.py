@@ -4,6 +4,7 @@ Reads Claude Code OpenTelemetry metrics from Prometheus and the enrollment /
 resource store. Distinguishes observed consumption, estimated cost, and quota.
 Missing telemetry is reported as null (Unknown), never as zero.
 """
+import asyncio
 import datetime as dt
 import json
 import logging
@@ -16,11 +17,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from . import __version__
-from .auth import require_ingest, require_role
+from . import alerts
+from .auth import client_ip, require_ingest, require_role
 from .config import settings
 from .models import AddResource, EnrollUser, QuotaObservation
 from .prometheus import PrometheusClient, PrometheusError, build_selector, scalar
-from .store import Store
+from .ingest_common import accept_quota
+from .routes_admin import router as admin_router
+from .runtime import store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("synergia.api")
@@ -36,14 +40,34 @@ def lot(metric: str, selector: str) -> str:
     """Last cumulative value of each series within the lookback window."""
     return f"last_over_time({metric}{selector}[{LOOKBACK}])"
 
-store = Store(settings.data_dir)
+async def _alert_loop():
+    """Evaluate alerts every minute; prune history hourly."""
+    last_prune = 0
+    while True:
+        try:
+            res = await asyncio.to_thread(alerts.run_once, store)
+            if res["events"]:
+                log.info("Alerts: %s new, %s delivered.", res["events"], res["delivered"])
+            if time.time() - last_prune > 3600:
+                pruned = await asyncio.to_thread(store.prune, settings.quota_retention_days,
+                                                 settings.audit_retention_days)
+                last_prune = time.time()
+                if any(pruned.values()):
+                    log.info("Retention prune: %s", pruned)
+        except Exception:
+            log.exception("alert loop iteration failed")
+        await asyncio.sleep(60)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.prom = PrometheusClient()
-    log.info("Synergia API %s up. Prometheus=%s", __version__, settings.prometheus_url)
+    task = asyncio.create_task(_alert_loop()) if settings.alerts_enabled else None
+    log.info("Synergia API %s up. Prometheus=%s DB=%s env=%s", __version__, settings.prometheus_url,
+             store.db.kind, settings.env)
     yield
+    if task:
+        task.cancel()
     await app.state.prom.aclose()
 
 
@@ -51,12 +75,13 @@ app = FastAPI(title="Synergia CLI Usage API", version=__version__, lifespan=life
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
-    allow_methods=["GET", "POST", "DELETE"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["X-API-Key", "Content-Type"],
 )
 
 viewer = Depends(require_role("viewer"))
 admin = Depends(require_role("admin"))
+app.include_router(admin_router)
 
 
 @app.exception_handler(ValueError)
@@ -399,16 +424,9 @@ def _limit_label(kind: str) -> str:
 
 
 @app.post("/api/quota/observations", status_code=201)
-async def ingest_quota(body: QuotaObservation, who=Depends(require_ingest())):
-    """Accept an ACTUAL quota observation from the quota agent."""
-    now = int(time.time())
-    if body.observed_at > now + 300 or body.observed_at < now - 86400:
-        raise HTTPException(status_code=400, detail="observed_at must be within the last 24 hours.")
-    if who["bound_email"] and who["bound_email"] != body.subject.email:
-        raise HTTPException(status_code=403, detail="This reporter key is bound to a different account.")
-    stored = store.add_quota_observation(body.model_dump(by_alias=True), who["role"])
-    log.info("Quota observation accepted (%s limits, via %s).", len(body.limits), who["role"])
-    return {"accepted": True, "observed_at": stored["observed_at"]}
+async def ingest_quota(body: QuotaObservation, request: Request, who=Depends(require_ingest())):
+    """Accept an ACTUAL quota observation from the quota agent (loopback path)."""
+    return accept_quota(body, who, client_ip(request))
 
 
 @app.get("/api/quota")
@@ -420,7 +438,9 @@ async def quota(_=viewer):
     """
     now = int(time.time())
     stale_after = settings.quota_stale_seconds
-    by_email = {(u.get("email") or "").lower(): u for u in store.list_users() if u.get("email")}
+    by_email = {e["email"]: {"label": e["full_name"], "team": e["team"], "account_uuid": e["account_uuid"],
+                             "employee_id": e["id"], "status": e["status"]}
+                for e in store.list_employees() if e.get("email")}
     accounts = []
     for email, entry in store.quota_entries().items():
         latest = entry.get("latest") or {}
@@ -455,6 +475,8 @@ async def quota(_=viewer):
             "label": user.get("label") or "",
             "team": user.get("team") or "",
             "account_uuid": user.get("account_uuid") or None,
+            "employee_id": user.get("employee_id"),
+            "enrollment_status": user.get("status") or "not_registered",
             "email_masked": _mask_email(email),
             "org_name": subject.get("org_name") or "",
             "subscription_type": subject.get("subscription_type") or "",

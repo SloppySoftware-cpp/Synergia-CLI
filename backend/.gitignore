@@ -5,3 +5,6 @@ data/users.json
 data/resources.json
 data/quota.json
 data/*.tmp
+data/.pepper
+data/*.db
+data/*.db-*

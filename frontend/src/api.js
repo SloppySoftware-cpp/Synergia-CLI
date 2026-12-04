@@ -74,23 +74,47 @@ async function request(path, { method = "GET", body } = {}) {
   return data;
 }
 
+const json = (path, method, body) => request(path, { method, body });
+const enc = encodeURIComponent;
+
 export const api = {
+  // Observed consumption (OpenTelemetry)
   health: () => request("/api/health"),
   summary: (q = "") => request(`/api/usage/summary${q}`),
   usageUsers: (q = "") => request(`/api/usage/users${q}`),
   models: (q = "") => request(`/api/usage/models${q}`),
   history: (q = "") => request(`/api/usage/history${q}`),
-  quota: () => request("/api/usage/quota"),
-  // ACTUAL subscription limits reported by each user's Claude Code (/usage).
-  quotaActual: () => request("/api/quota"),
-  // OBSERVED OpenTelemetry consumption in rolling 5h / 7d windows (not quota).
   windows: () => request("/api/usage/windows"),
+  // Subscription quota (actual)
+  quota: () => request("/api/usage/quota"),
+  quotaActual: () => request("/api/quota"),
+  quotaHistory: (id, hours = 168) => request(`/api/quota/history?employee_id=${enc(id)}&hours=${hours}`),
+  quotaTrend: (hours = 168) => request(`/api/quota/trend?hours=${hours}`),
+  // Legacy account mapping
   users: () => request("/api/users"),
-  enroll: (b) => request("/api/users", { method: "POST", body: b }),
-  unenroll: (uuid) =>
-    request(`/api/users/${encodeURIComponent(uuid)}`, { method: "DELETE" }),
+  enroll: (b) => json("/api/users", "POST", b),
+  unenroll: (uuid) => json(`/api/users/${enc(uuid)}`, "DELETE"),
+  // Employees and onboarding
+  whoami: () => request("/api/whoami"),
+  employees: () => request("/api/employees"),
+  employee: (id) => request(`/api/employees/${enc(id)}`),
+  registerEmployee: (b) => json("/api/employees", "POST", b),
+  updateEmployee: (id, b) => json(`/api/employees/${enc(id)}`, "PATCH", b),
+  regenerateInvite: (id) => json(`/api/employees/${enc(id)}/invitation`, "POST"),
+  revokeEmployee: (id) => json(`/api/employees/${enc(id)}/revoke`, "POST"),
+  offboardEmployee: (id, purge) => json(`/api/employees/${enc(id)}?purge_history=${purge ? "true" : "false"}`, "DELETE"),
+  onboardingScript: (os, token) => json("/api/onboarding/script", "POST", { os, token }),
+  fleet: () => request("/api/fleet"),
+  telemetryHealth: () => request("/api/telemetry/health"),
+  audit: () => request("/api/audit?limit=100"),
+  // Alerts
+  alerts: (hours = 168) => request(`/api/alerts?hours=${hours}`),
+  alertConfig: () => request("/api/alerts/config"),
+  saveAlertConfig: (b) => json("/api/alerts/config", "PUT", b),
+  testAlert: () => json("/api/alerts/test", "POST"),
+  // Resources
   resources: () => request("/api/resources"),
-  addResource: (b) => request("/api/resources", { method: "POST", body: b }),
+  addResource: (b) => json("/api/resources", "POST", b),
 };
 
 // Formatting that never turns Unknown (null) into a misleading zero.
@@ -121,5 +145,38 @@ export const fmt = {
   },
   time(ts) {
     return ts ? new Date(ts * 1000).toLocaleString() : "Unknown";
+  },
+  short(ts) {
+    if (!ts) return "Unknown";
+    const d = new Date(ts * 1000);
+    const sameDay = d.toDateString() === new Date().toDateString();
+    return sameDay
+      ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      : d.toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  },
+  // "3 min ago" / "never" for null.
+  rel(ts, never = "Never") {
+    if (!ts) return never;
+    const s = Math.round(Date.now() / 1000 - ts);
+    if (s < 60) return "just now";
+    if (s < 3600) return `${Math.round(s / 60)} min ago`;
+    if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+    return `${Math.round(s / 86400)} d ago`;
+  },
+  // "in 2 h 14 min" countdown to a future epoch.
+  until(ts) {
+    if (!ts) return "Unknown";
+    let s = Math.round(ts - Date.now() / 1000);
+    if (s <= 0) return "reset";
+    const d = Math.floor(s / 86400); s -= d * 86400;
+    const h = Math.floor(s / 3600); s -= h * 3600;
+    const m = Math.floor(s / 60);
+    if (d) return `in ${d} d ${h} h`;
+    if (h) return `in ${h} h ${m} min`;
+    return `in ${Math.max(1, m)} min`;
+  },
+  compact(v) {
+    if (v === null || v === undefined) return "Unknown";
+    return Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(v);
   },
 };

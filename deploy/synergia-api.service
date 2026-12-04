@@ -1,10 +1,11 @@
 [Unit]
 Description=Synergia CLI usage API (FastAPI, loopback live; reach via SSH tunnel)
-After=network-online.target
+After=network-online.target docker.service
 
 [Service]
 WorkingDirectory=%h/Synergia-CLI/backend
 EnvironmentFile=-%h/.config/synergia/synergia.env
+EnvironmentFile=-%h/.config/synergia/backend.env
 ExecStart=%h/Synergia-CLI/deploy/run-api.sh
 Restart=on-failure
 RestartSec=5

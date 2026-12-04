@@ -1,0 +1,21 @@
+[Unit]
+Description=Synergia ingestion gateway (enrollment, quota, OTel; loopback pilot, reach via SSH tunnel)
+After=network-online.target docker.service
+
+[Service]
+WorkingDirectory=%h/Synergia-CLI/backend
+EnvironmentFile=-%h/.config/synergia/synergia.env
+EnvironmentFile=-%h/.config/synergia/backend.env
+# Bind settings live here, never in the shared env file (other services read it).
+Environment=SYNERGIA_GATEWAY_HOST=127.0.0.1
+Environment=SYNERGIA_GATEWAY_PORT=8787
+# For approved TLS (production LAN exposure), set both and change the host:
+# Environment=SYNERGIA_GATEWAY_TLS_CERT=%h/.config/synergia/tls/gateway.crt
+# Environment=SYNERGIA_GATEWAY_TLS_KEY=%h/.config/synergia/tls/gateway.key
+Environment=SYNERGIA_ALERTS=0
+ExecStart=%h/Synergia-CLI/deploy/run-gateway.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
