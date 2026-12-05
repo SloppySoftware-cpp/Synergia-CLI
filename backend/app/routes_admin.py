@@ -6,6 +6,9 @@ never returned by this API at all (they are issued only to the employee's
 machine through the gateway's token exchange).
 """
 import asyncio
+import ipaddress
+import json
+import ssl
 import time
 
 import httpx
@@ -71,7 +74,12 @@ def _employee_view(emp: dict, role: str, quota_by_email: dict, now: int) -> dict
     if inv:
         inv_state = ("used" if inv["used_at"] else "revoked" if inv["revoked_at"]
                      else "expired" if inv["expires_at"] <= now else "pending")
-        invitation = {"state": inv_state, "created_at": inv["created_at"], "expires_at": inv["expires_at"]}
+        invitation = {"state": inv_state, "created_at": inv["created_at"], "expires_at": inv["expires_at"],
+                      "downloaded_at": inv.get("downloaded_at"), "last_seen_at": inv.get("last_seen_at"),
+                      "last_error": inv.get("last_error") or None, "last_error_at": inv.get("last_error_at"),
+                      "used_at": inv.get("used_at")}
+        if role == "admin":
+            invitation["last_seen_ip"] = inv.get("last_seen_ip") or None
     stale_s = settings.quota_stale_seconds
     last_q, last_o = emp.get("last_quota_at"), emp.get("last_otel_at")
     quota_state = "never" if not last_q else ("fresh" if now - last_q <= stale_s else "stale")
@@ -235,8 +243,127 @@ async def onboarding_script(request: Request, who=admin):
     if not inv:
         raise HTTPException(status_code=400, detail=f"Token not usable ({reason}); regenerate the invitation.")
     name, script = onboarding.render_package(os_name, token=token)
+    store.note_invitation(inv["id"], downloaded=True)
     store.audit(who["actor"], "onboarding.script_rendered", inv["employee_id"], {"os": os_name})
     return JSONResponse(headers=NO_STORE, content={"filename": name, "script": script})
+
+
+def _cert_info(path: str) -> dict | None:
+    try:
+        d = ssl._ssl._test_decode_cert(path)  # noqa: SLF001  (stdlib, no extra dependency)
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    exp = int(ssl.cert_time_to_seconds(d["notAfter"]))
+    sans = [f"{k}:{v}" for k, v in d.get("subjectAltName", ())]
+    return {"expires_at": exp, "days_left": (exp - int(time.time())) // 86400, "names": sans,
+            "sha256": onboarding.trust_sha256()}
+
+
+def _check(cid: str, label: str, status: str, detail: str, action: str = "") -> dict:
+    return {"id": cid, "label": label, "status": status, "detail": detail, "action": action}
+
+
+@router.get("/api/onboarding/readiness")
+async def onboarding_readiness(who=viewer):
+    """Is the server ready for employees to run their setup file? Everything an admin needs, no commands."""
+    now = int(time.time())
+    url = settings.public_ingest_url
+    checks = []
+    tunnel = onboarding.tunnel_mode()
+    provision_cmd = "Run deploy/provision-server.sh once on the server (asks for the sudo password)."
+
+    # 1. HTTPS gateway answers with the certificate employees will pin
+    if tunnel:
+        checks.append(_check("gateway", "Secure gateway", "fail",
+                             f"Employees would need an SSH tunnel ({url}).", provision_cmd))
+    else:
+        try:
+            verify = ssl.create_default_context(cafile=settings.ingest_trust_file) if settings.ingest_trust_file else True
+            async with httpx.AsyncClient(timeout=4, verify=verify) as c:
+                r = await c.get(url + "/healthz")
+            ok = r.status_code == 200
+            checks.append(_check("gateway", "Secure gateway", "ok" if ok else "fail",
+                                 f"{url} answers over HTTPS with the pinned certificate." if ok else
+                                 f"{url} answered HTTP {r.status_code}.",
+                                 "" if ok else "Restart the gateway: systemctl --user restart synergia-gateway"))
+        except (httpx.HTTPError, ssl.SSLError, OSError) as exc:
+            checks.append(_check("gateway", "Secure gateway", "fail", f"{url} is not reachable from the server "
+                                 f"({type(exc).__name__}).", "Check: systemctl --user status synergia-gateway"))
+
+    # 2. Certificate
+    cert = _cert_info(settings.ingest_trust_file) if settings.ingest_trust_file else None
+    if settings.ingest_trust_file and not cert:
+        checks.append(_check("certificate", "Server certificate", "fail", "The pinned certificate cannot be read.",
+                             provision_cmd))
+    elif cert:
+        st = "fail" if cert["days_left"] < 0 else "warn" if cert["days_left"] < 30 else "ok"
+        checks.append(_check("certificate", "Server certificate", st,
+                             f"Pinned in every setup file; valid {max(cert['days_left'], 0)} more days "
+                             f"({', '.join(cert['names'])}).",
+                             "" if st == "ok" else "Renew: deploy/tls/make-gateway-cert.sh --ip 192.168.70.32 "
+                             "--force, then send enrolled employees a new setup file."))
+    elif not tunnel:
+        checks.append(_check("certificate", "Server certificate", "ok",
+                             "Issued by a CA that employee computers already trust (no pin needed)."))
+
+    # 3. Approved office networks
+    nets, bad = [], []
+    for c in settings.gateway_allowed_cidrs:
+        try:
+            n = ipaddress.ip_network(c, strict=False)
+            (nets if n.is_private and n.prefixlen >= 16 else bad).append(n)
+        except ValueError:
+            bad.append(c)
+    if not nets or bad:
+        checks.append(_check("networks", "Approved office networks", "fail",
+                             "No approved networks configured." if not nets else
+                             f"Rejected entries (must be private, /16 or smaller): {', '.join(map(str, bad))}.",
+                             provision_cmd))
+    else:
+        checks.append(_check("networks", "Approved office networks", "ok",
+                             f"Any computer on {', '.join(map(str, nets))} can enroll. No per-employee setup."))
+
+    # 4. Firewall, as recorded by the provisioning script (the API cannot read firewall rules itself)
+    state = {}
+    try:
+        with open(settings.provision_state_file, encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        pass
+    fw = state.get("firewall") or {}
+    opened = set(fw.get("networks") or [])
+    missing = [str(n) for n in nets if str(n) not in opened]
+    if fw.get("status") in ("applied", "inactive") and not missing:
+        checks.append(_check("firewall", "Server firewall", "ok" if fw["status"] == "applied" else "warn",
+                             f"Port {fw.get('port', 8443)} open to the approved networks only "
+                             f"(provisioned {time.strftime('%Y-%m-%d %H:%M', time.localtime(fw.get('at', 0)))})."
+                             if fw["status"] == "applied" else
+                             "The firewall (ufw) is inactive, so nothing blocks the port; the gateway's own "
+                             "network check still applies."))
+    else:
+        checks.append(_check("firewall", "Server firewall", "fail",
+                             "Not opened yet for: " + ", ".join(missing or [str(n) for n in nets]) + ".",
+                             provision_cmd))
+
+    # 5. Evidence: real connections from office networks
+    seen = store.kv_get("gateway_seen", {}) or {}
+    networks = [{"cidr": str(n), "last_seen_at": (seen.get(str(n)) or {}).get("at"),
+                 "last_seen_ip": (seen.get(str(n)) or {}).get("ip") if who["role"] == "admin" else None}
+                for n in nets]
+    reached = [x for x in networks if x["last_seen_at"]]
+    checks.append(_check("activity", "Connections from office computers",
+                         "ok" if reached else "unknown",
+                         ("Reached the gateway from " + ", ".join(x["cidr"] for x in reached) + ".") if reached else
+                         "No office computer has connected yet. The first employee's setup will confirm it."))
+
+    refusals = []
+    if who["role"] == "admin":
+        for e in store.audit_entries(20, action="gateway.network_refused", since=now - 7 * 86400):
+            refusals.append({"ip": (e.get("detail") or {}).get("ip") or e.get("ip"), "at": e["at"]})
+    required = {"gateway", "certificate", "networks", "firewall"}
+    ready = all(c["status"] in ("ok", "warn") for c in checks if c["id"] in required)
+    return {"ready": ready, "gateway_url": url, "checks": checks, "networks": networks, "certificate": cert,
+            "provisioned_at": state.get("provisioned_at"), "recent_refusals": refusals, "as_of": now}
 
 
 @router.get("/api/audit")

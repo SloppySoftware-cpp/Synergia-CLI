@@ -23,8 +23,8 @@ The setup shows this text and continues only after you type `YES`.
 
 ## Before you start
 
-1. **Be on the office network** (the setup talks to the Synergia server over the office LAN,
-   encrypted with HTTPS).
+1. **Be on the office network** (192.168.20.x or 192.168.70.x; the setup talks to the Synergia
+   server over the office LAN, encrypted with HTTPS). Nothing to configure on your computer.
 2. **Claude Code is installed and signed in with your work account.** Open it once; if it asks
    you to log in, do so with your work email.
 3. **Your setup file** from the Synergia administrator: `Synergia-Setup.cmd` (Windows) or
@@ -43,10 +43,13 @@ The setup shows this text and continues only after you type `YES`.
 3. A black window opens and checks your computer.
    - If Python is missing it asks: *"Install Python 3.12 for your Windows account now?"*
      Type `Y` and press Enter. This installs Python for you only (no administrator rights).
-4. It shows the Claude account it found and the text above. Check it is **your** work account,
-   then type `YES` (capital letters) and press **Enter**.
-5. Wait about a minute. When you see **Setup finished. You can close this window.**, press any key.
-6. **Close and reopen Claude Code** (all its windows) so it starts sending usage data.
+4. It checks everything before asking you anything: Claude Code is signed in with the account
+   this file is for, the Synergia server answers securely, and the invitation is valid. If a check
+   fails it says exactly what to do, and nothing is changed.
+5. It shows what is collected (the text above). Type `YES` (capital letters) and press **Enter**.
+6. Wait about a minute. It ends with a summary (connected, enrolled, first report sent, reports
+   every 15 minutes) and **Setup finished. You can close this window.** Press any key.
+7. **Close and reopen Claude Code** (all its windows) so it starts sending usage data.
 
 Afterwards, the Start menu has a **Synergia** folder with:
 
@@ -91,16 +94,19 @@ this computer's access immediately.
 
 | What you see | What to do |
 |---|---|
-| `Could not reach ...` / connection timed out | Connect to the office network and run the file again. |
+| `Could not reach the Synergia server` (after 3 tries) | Connect to the office network and run the file again. The message shows your computer's address and the office networks. |
+| `Your computer (...) is not on an approved office network` | You are on another network (home, guest Wi-Fi, mobile hotspot). Connect to the office network and run the same file again. |
 | `certificate verify failed` | Do not continue. Tell your administrator: the computer reached a server that is not Synergia. |
 | `Enrollment token not accepted (expired)` or `(used)` | Ask your administrator for a new setup file. |
-| The account shown is not yours, or enrollment is refused because the account does not match | In Claude Code, run `/logout`, sign in with your work account, then run the file again. |
+| `signed in as ..., but this setup file is for a different account` | In Claude Code, run `/logout`, sign in with your work account, then run the same file again. |
 | `Python 3.9+ is required` | Install Python from python.org (tick "Add python.exe to PATH"), then run the file again. |
 | The window closes or a policy message says scripts are blocked | Your computer's security policy blocks setup scripts. Contact IT or your Synergia administrator. |
 | Status shows `stale` | Your computer was off or away from the office. Reports resume on their own; use **Repair** if not. |
 
-Running the setup file twice is safe: if this computer is already connected it says so and keeps
-the existing connection.
+Running the setup file again is always safe. Every check happens before the invitation is used,
+so after any failure you fix the problem and run the same file. If the network drops in the
+middle of setup, running the same file within 15 minutes finishes it. If this computer is already
+connected, it says so and keeps the existing connection.
 
 ## Away from the office (technical fallback)
 

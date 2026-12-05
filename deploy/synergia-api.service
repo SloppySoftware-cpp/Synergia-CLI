@@ -6,6 +6,9 @@ After=network-online.target docker.service
 WorkingDirectory=%h/Synergia-CLI/backend
 EnvironmentFile=-%h/.config/synergia/synergia.env
 EnvironmentFile=-%h/.config/synergia/backend.env
+# Approved office networks, for the onboarding readiness check and installer diagnostics.
+Environment=SYNERGIA_GATEWAY_ALLOWED_CIDRS=192.168.20.0/24,192.168.70.0/24
+EnvironmentFile=-%h/.config/synergia/gateway.env
 ExecStart=%h/Synergia-CLI/deploy/run-api.sh
 Restart=on-failure
 RestartSec=5

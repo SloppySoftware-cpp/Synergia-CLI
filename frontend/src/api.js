@@ -106,6 +106,7 @@ export const api = {
   onboardingScript: (os, token) => json("/api/onboarding/script", "POST", { os, token }),
   fleet: () => request("/api/fleet"),
   telemetryHealth: () => request("/api/telemetry/health"),
+  onboardingReadiness: () => request("/api/onboarding/readiness"),
   audit: () => request("/api/audit?limit=100"),
   // Alerts
   alerts: (hours = 168) => request(`/api/alerts?hours=${hours}`),

@@ -3,6 +3,7 @@ import { ArrowLeft, ArrowRight, Check, ClipboardList, Eye, KeyRound, PlugZap, Sh
 import { api, fmt } from "../api.js";
 import { Badge, Banner, Button, Card, CardHeader, EmptyState, Field, PageHeader, Segmented, Table, Td, Th, asArray, cx } from "../ui.jsx";
 import { ConnectionChecklist, EmployeeDialog, EnrollmentBadge, OS_OPTIONS, OnboardingPackage, ReportingBadge, osLabel } from "./shared.jsx";
+import { OnboardingReadiness } from "./Readiness.jsx";
 
 const STEPS = [
   { title: "Employee information", icon: ClipboardList },
@@ -217,7 +218,7 @@ function Wizard({ live, isAdmin, reload, demo }) {
                 {connected ? <Badge tone="ok" dot>Connected</Badge> : <Badge tone="accent" dot>Waiting</Badge>}
               </div>
               <ConnectionChecklist emp={emp} />
-              <p className="mt-4 text-xs text-muted">{live ? "Checks every 5 seconds. You can leave this page; status also appears in the directory." : "Demo mode: no real connection."}</p>
+              <p className="mt-4 text-xs text-muted">{live ? "Updates every 5 seconds. You can leave this page; status also appears in the directory." : "Demo mode: no real connection."}</p>
             </div>
           </div>
         </div>
@@ -241,6 +242,7 @@ export default function Enrollment({ data, live, isAdmin, reload }) {
     <>
       <PageHeader eyebrow="Onboarding" title="Enrollment"
         description="Register an employee, generate a single-use invitation and verify that their computer connects. Each employee gets a credential bound to their own Claude account." />
+      <div className="mb-6"><OnboardingReadiness live={live} demo={demo} isAdmin={isAdmin} compact /></div>
       <Wizard live={live} isAdmin={isAdmin} reload={reload} demo={demo} />
 
       <Card className="mt-8" padded={false}>

@@ -95,8 +95,12 @@ class Store:
         except Exception:  # auditing must never break the request path
             log.exception("audit write failed")
 
-    def audit_entries(self, limit: int = 200, target: str | None = None) -> list[dict]:
-        if target:
+    def audit_entries(self, limit: int = 200, target: str | None = None, action: str | None = None,
+                      since: int | None = None) -> list[dict]:
+        if action:
+            rows = self.db.query("SELECT * FROM audit_log WHERE action = ? AND at >= ? ORDER BY at DESC LIMIT ?",
+                                 (action, since or 0, limit))
+        elif target:
             rows = self.db.query("SELECT * FROM audit_log WHERE target = ? ORDER BY at DESC LIMIT ?",
                                  (target, limit))
         else:
@@ -212,8 +216,31 @@ class Store:
         return token, self.db.one("SELECT * FROM invitations WHERE id = ?", (tid,))
 
     def latest_invitation(self, emp_id: str) -> dict | None:
-        return self.db.one("SELECT id, created_at, expires_at, used_at, revoked_at FROM invitations "
+        return self.db.one("SELECT id, created_at, expires_at, used_at, revoked_at, downloaded_at, last_seen_at, "
+                           "last_seen_ip, last_error, last_error_at FROM invitations "
                            "WHERE employee_id = ? ORDER BY created_at DESC LIMIT 1", (emp_id,))
+
+    def find_invitation(self, token: str) -> dict | None:
+        """The invitation a token belongs to, in any state (None if unknown or wrong secret)."""
+        parsed = security.parse_token(token, "enr")
+        if not parsed:
+            return None
+        tid, secret = parsed
+        inv = self.db.one("SELECT * FROM invitations WHERE id = ?", (tid,))
+        return inv if inv and security.secret_matches(secret, inv["token_hash"]) else None
+
+    def note_invitation(self, inv_id: str, *, downloaded: bool = False, seen_ip: str | None = None,
+                        error: str | None = None) -> None:
+        """Record enrollment progress for the admin dashboard."""
+        now = _now()
+        if downloaded:
+            self.db.execute("UPDATE invitations SET downloaded_at = ? WHERE id = ?", (now, inv_id))
+        if seen_ip is not None:
+            self.db.execute("UPDATE invitations SET last_seen_at = ?, last_seen_ip = ? WHERE id = ?",
+                            (now, seen_ip[:64], inv_id))
+        if error is not None:
+            self.db.execute("UPDATE invitations SET last_error = ?, last_error_at = ? WHERE id = ?",
+                            (error[:120], now if error else None, inv_id))
 
     def redeem_invitation(self, token: str) -> tuple[dict | None, str]:
         """Validate an enrollment token. Returns (invitation, reason). Does not consume."""
@@ -237,8 +264,9 @@ class Store:
         now = _now()
         token, cid, h = security.make_token("rep")
         with self.db.tx() as t:
-            n = t.execute("UPDATE invitations SET used_at = ? WHERE id = ? AND used_at IS NULL "
-                          "AND revoked_at IS NULL", (now, inv["id"]))
+            n = t.execute("UPDATE invitations SET used_at = ?, used_hostname = ?, last_error = '' "
+                          "WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL",
+                          (now, (enrollment.get("hostname") or "")[:63], inv["id"]))
             if n != 1:
                 raise ValueError("Invitation already used.")
             # Re-enrollment replaces any earlier credential for this employee.
@@ -255,6 +283,28 @@ class Store:
                  enrollment.get("subscription_type") or "", enrollment.get("os") or "",
                  enrollment.get("hostname") or "", now, inv["employee_id"]),
             )
+        return token, self.db.one("SELECT id, employee_id, created_at, expires_at FROM credentials WHERE id = ?",
+                                  (cid,))
+
+    def reissue_after_retry(self, inv: dict, ttl_days: int, window_s: int, hostname: str) -> tuple[str, dict] | None:
+        """Safe retry: the same computer re-sends a just-used token (e.g. the response was lost).
+
+        Only within `window_s` of first use, from the same hostname, while the employee is active.
+        The earlier credential (never received) is revoked and a fresh one issued.
+        """
+        now = _now()
+        if (not inv.get("used_at") or inv.get("revoked_at") or now - inv["used_at"] > window_s
+                or not hostname or (inv.get("used_hostname") or "") != hostname[:63]):
+            return None
+        emp = self.get_employee(inv["employee_id"])
+        if not emp or emp["status"] != "active":
+            return None
+        token, cid, h = security.make_token("rep")
+        with self.db.tx() as t:
+            t.execute("UPDATE credentials SET revoked_at = ? WHERE employee_id = ? AND revoked_at IS NULL",
+                      (now, inv["employee_id"]))
+            t.execute("INSERT INTO credentials (id, employee_id, secret_hash, created_at, expires_at) "
+                      "VALUES (?,?,?,?,?)", (cid, inv["employee_id"], h, now, now + ttl_days * 86400))
         return token, self.db.one("SELECT id, employee_id, created_at, expires_at FROM credentials WHERE id = ?",
                                   (cid,))
 

@@ -69,7 +69,14 @@ def render_installer(os_name: str, server: str | None = None, token: str = "") -
                 .replace("__SYNERGIA_TOKEN__", token)
                 .replace("__SYNERGIA_AGENT_SHA256__", agent_sha256())
                 .replace("__SYNERGIA_AGENT_B64__", base64.b64encode(agent_bytes()).decode())
-                .replace("__SYNERGIA_TRUST_B64__", base64.b64encode(trust_pem().encode()).decode()))
+                .replace("__SYNERGIA_TRUST_B64__", base64.b64encode(trust_pem().encode()).decode())
+                .replace("__SYNERGIA_NETWORKS__", approved_networks_text()))
+
+
+def approved_networks_text() -> str:
+    """Approved office networks, embedded for the installer's diagnostics (not used for security)."""
+    nets = ",".join(settings.gateway_allowed_cidrs)
+    return nets if re.match(r"^[0-9./,:a-fA-F]*$", nets) else ""
 
 
 _CMD_WRAPPER = r"""@echo off

@@ -66,8 +66,8 @@ def ident(email, org=ORG):
     return {"email": email, "org_id": org, "org_name": "Synthetic Org", "subscription_type": "team"}
 
 
-def exchange_body(token, email, org=ORG, consent=True):
-    return {"token": token, "identity": ident(email, org), "host": {"hostname": "test-host", "os": "linux"},
+def exchange_body(token, email, org=ORG, consent=True, hostname="test-host"):
+    return {"token": token, "identity": ident(email, org), "host": {"hostname": hostname, "os": "linux"},
             "consent": {"granted": consent, "disclosure_version": "2026-12-04"}, "agent_version": "test"}
 
 
@@ -148,7 +148,8 @@ def run():
         check("valid exchange -> credential issued", ex.status_code == 200 and ex.json()["credential"].startswith("syn_rep_"))
         a_cred = ex.json()["credential"]
         check("exchange response not cacheable", ex.headers.get("cache-control") == "no-store")
-        check("token reuse -> 410 used", gw.post("/ingest/v1/enroll", json=exchange_body(a_tok, "asha@example.com")).status_code == 410)
+        check("token reuse from another computer -> 410 used",
+              gw.post("/ingest/v1/enroll", json=exchange_body(a_tok, "asha@example.com", hostname="other-pc")).status_code == 410)
         # expiry
         store.db.execute("UPDATE invitations SET expires_at = ? WHERE employee_id = ?", (int(time.time()) - 1, b_emp["id"]))
         e = gw.post("/ingest/v1/enroll", json=exchange_body(b_tok, "ben@example.com"))
@@ -323,6 +324,112 @@ def run():
                  for _ in range(12)]
         check("enrollment endpoint rate limited -> 429", 429 in codes)
         check("legacy /api/users still lists mapped accounts", any(u["account_uuid"] == "uuid-a" for u in api.get("/api/users", headers=V).json()["users"]))
+
+    # ---------------- onboarding: preflight, safe retry, progress, readiness, network diagnostics
+    from app import gateway as gwmod
+    from app.security import limiter as _lim
+    _lim._hits.clear()  # earlier blocks used up this minute's enrollment attempts
+    with TestClient(api_app) as api, TestClient(as_client(gw_app, "127.0.0.1")) as gw:
+        ADM = {"X-API-Key": "adminkey"}
+        r = api.post("/api/employees", headers=ADM, json={"full_name": "Retry Test", "email": "retry@example.com",
+                                                          "team": "QA", "os": "windows"})
+        rid, rtok = r.json()["employee"]["id"], r.json()["onboarding"]["token"]
+        check("readiness: progress starts empty", api.get(f"/api/employees/{rid}", headers=ADM).json()["invitation"]["last_seen_at"] is None)
+        d = api.post("/api/onboarding/script", headers=ADM, json={"os": "windows", "token": rtok})
+        check("script download recorded", d.status_code == 200 and
+              api.get(f"/api/employees/{rid}", headers=ADM).json()["invitation"]["downloaded_at"])
+        pf = gw.post("/ingest/v1/preflight", json={"token": rtok, "host": {"hostname": "pc-1"}})
+        check("preflight: valid invitation, not consumed", pf.status_code == 200 and pf.json()["invitation"] == "valid"
+              and store.redeem_invitation(rtok)[0] is not None)
+        check("preflight: progress shows the computer reached the server",
+              api.get(f"/api/employees/{rid}", headers=ADM).json()["invitation"]["last_seen_at"])
+        wrong = gw.post("/ingest/v1/preflight", json={"token": rtok, "email": "other@example.com", "host": {"hostname": "pc-1"}})
+        check("preflight: wrong Claude account caught before the disclosure",
+              wrong.status_code == 403 and "other@example.com" in wrong.json()["detail"])
+        check("preflight: right account passes",
+              gw.post("/ingest/v1/preflight", json={"token": rtok, "email": "retry@example.com"}).status_code == 200)
+        check("preflight without token: connectivity only", gw.post("/ingest/v1/preflight", json={}).json()["gateway"] == "ok")
+        check("preflight: bad token -> 401", gw.post("/ingest/v1/preflight", json={"token": "syn_enr_x.y"}).status_code == 401)
+        bad = gw.post("/ingest/v1/enroll", json=exchange_body(rtok, "someone.else@example.com", hostname="pc-1"))
+        emp_r = api.get(f"/api/employees/{rid}", headers=ADM).json()
+        check("refused attempt shown to admin", bad.status_code == 403 and emp_r["invitation"]["last_error"] == "email_mismatch")
+        _lim._hits.clear()
+        e1 = gw.post("/ingest/v1/enroll", json=exchange_body(rtok, "retry@example.com", hostname="pc-1"))
+        check("enroll ok", e1.status_code == 200)
+        c1 = e1.json()["credential"]
+        pf2 = gw.post("/ingest/v1/preflight", json={"token": rtok, "host": {"hostname": "pc-1"}})
+        check("preflight after use, same computer: resumable", pf2.status_code == 200 and pf2.json()["invitation"] == "retry")
+        check("preflight after use, other computer: 410",
+              gw.post("/ingest/v1/preflight", json={"token": rtok, "host": {"hostname": "pc-2"}}).status_code == 410)
+        e2 = gw.post("/ingest/v1/enroll", json=exchange_body(rtok, "retry@example.com", hostname="pc-1"))
+        check("lost response: same computer retries and gets a fresh credential",
+              e2.status_code == 200 and e2.json()["credential"] != c1)
+        check("earlier (undelivered) credential revoked",
+              gw.get("/ingest/v1/status", headers={"Authorization": f"Bearer {c1}"}).status_code == 401 and
+              gw.get("/ingest/v1/status", headers={"Authorization": f"Bearer {e2.json()['credential']}"}).status_code == 200)
+        check("retry still checks identity",
+              gw.post("/ingest/v1/enroll", json=exchange_body(rtok, "x@example.com", hostname="pc-1")).status_code == 403)
+        check("retry audited", any(e["action"] == "enroll.retry_reissued" for e in store.audit_entries(50, target=rid)))
+        inv = store.find_invitation(rtok)
+        store.db.execute("UPDATE invitations SET used_at = ? WHERE id = ?", (inv["used_at"] - 3600, inv["id"]))
+        check("retry window expires (15 min)",
+              gw.post("/ingest/v1/enroll", json=exchange_body(rtok, "retry@example.com", hostname="pc-1")).status_code == 410)
+
+        saved_nets = gwmod.ALLOWED_NETS
+        gwmod.ALLOWED_NETS = gwmod._parse_cidrs("192.168.20.0/24,192.168.70.0/24")
+        gwmod._refused_at.clear(); gwmod._seen_at.clear()
+        with TestClient(as_client(gw_app, "192.168.20.57")) as s20, TestClient(as_client(gw_app, "192.168.70.77")) as s70, \
+                TestClient(as_client(gw_app, "10.20.30.40")) as outside:
+            check("office subnet 192.168.20.0/24 accepted", s20.post("/ingest/v1/preflight", json={}).json()["network"] == "192.168.20.0/24")
+            check("office subnet 192.168.70.0/24 accepted", s70.post("/ingest/v1/preflight", json={}).json()["network"] == "192.168.70.0/24")
+            ro = outside.post("/ingest/v1/preflight", json={})
+            check("outside network: 403 with the employee's address and approved networks",
+                  ro.status_code == 403 and "10.20.30.40" in ro.json()["detail"] and "192.168.20.0/24" in ro.json()["detail"]
+                  and ro.json()["code"] == "network_not_approved")
+            outside.post("/ingest/v1/preflight", json={})
+        refused = store.audit_entries(10, action="gateway.network_refused", since=0)
+        check("refusal audited once (throttled)", len([e for e in refused if e["detail"].get("ip") == "10.20.30.40"]) == 1)
+        seen = store.kv_get("gateway_seen", {})
+        check("office connections recorded per network", set(seen) == {"192.168.20.0/24", "192.168.70.0/24"})
+        gwmod.ALLOWED_NETS = saved_nets
+
+        settings.gateway_allowed_cidrs = ["192.168.20.0/24", "192.168.70.0/24"]
+        state_path = os.path.join(TMP, "provision-state.json")
+        settings.provision_state_file = state_path
+        rd = api.get("/api/onboarding/readiness", headers=ADM).json()
+        checks_by = {c["id"]: c for c in rd["checks"]}
+        check("readiness: firewall not provisioned -> not ready with action",
+              checks_by["firewall"]["status"] == "fail" and "provision-server.sh" in checks_by["firewall"]["action"] and not rd["ready"])
+        check("readiness: networks ok, activity per network",
+              checks_by["networks"]["status"] == "ok" and all(n["last_seen_at"] for n in rd["networks"]))
+        check("readiness: refusals listed for admin", any(x["ip"] == "10.20.30.40" for x in rd["recent_refusals"]))
+        json.dump({"firewall": {"status": "applied", "networks": ["192.168.20.0/24", "192.168.70.0/24"], "port": 8443,
+                                "at": int(time.time())}}, open(state_path, "w"))
+        checks_by = {c["id"]: c for c in api.get("/api/onboarding/readiness", headers=ADM).json()["checks"]}
+        check("readiness: provisioned firewall recognised", checks_by["firewall"]["status"] == "ok")
+        rv = api.get("/api/onboarding/readiness", headers={"X-API-Key": "viewerkey"}).json()
+        check("readiness: viewers see no addresses", rv["recent_refusals"] == [] and all(n["last_seen_ip"] is None for n in rv["networks"]))
+        settings.gateway_allowed_cidrs = ["0.0.0.0/0"]
+        checks_by = {c["id"]: c for c in api.get("/api/onboarding/readiness", headers=ADM).json()["checks"]}
+        check("readiness: unrestricted network rejected", checks_by["networks"]["status"] == "fail")
+        settings.gateway_allowed_cidrs = []
+
+    # ---------------- schema upgrade v1 -> v2
+    d3 = tempfile.mkdtemp(prefix="synergia-v1-")
+    import sqlite3
+    con = sqlite3.connect(f"{d3}/v1.db")
+    con.executescript("""CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta VALUES ('version', '1');
+        CREATE TABLE invitations (id TEXT PRIMARY KEY, employee_id TEXT NOT NULL, token_hash TEXT NOT NULL,
+            created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, used_at BIGINT, revoked_at BIGINT,
+            created_by TEXT NOT NULL DEFAULT '');
+        INSERT INTO invitations VALUES ('inv_old', 'emp_old', 'h', 1, 2, NULL, NULL, 'x');""")
+    con.commit(); con.close()
+    s4 = Store(__import__("pathlib").Path(d3), f"sqlite:///{d3}/v1.db")
+    check("schema v1 database upgraded in place",
+          s4.db.one("SELECT value FROM schema_meta WHERE key = 'version'")["value"] == "2"
+          and s4.db.one("SELECT last_seen_ip, downloaded_at FROM invitations WHERE id = 'inv_old'")["last_seen_ip"] == "")
+    shutil.rmtree(d3, ignore_errors=True)
 
     # ---------------- JSON store migration
     d2 = tempfile.mkdtemp(prefix="synergia-mig-")

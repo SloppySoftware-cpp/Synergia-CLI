@@ -16,8 +16,10 @@ Environment=SYNERGIA_GATEWAY_TLS_HOST=192.168.70.32
 Environment=SYNERGIA_GATEWAY_TLS_PORT=8443
 Environment=SYNERGIA_GATEWAY_TLS_CERT=%h/.config/synergia/tls/gateway.pem
 Environment=SYNERGIA_GATEWAY_TLS_KEY=%h/.config/synergia/tls/gateway.key
-# Approved source networks (loopback is always allowed). Keep in step with the firewall rule.
-Environment=SYNERGIA_GATEWAY_ALLOWED_CIDRS=192.168.70.0/24
+# Approved office networks (loopback is always allowed). INGSOL defaults; the provisioned
+# list in gateway.env (deploy/provision-server.sh) overrides these and survives redeploys.
+Environment=SYNERGIA_GATEWAY_ALLOWED_CIDRS=192.168.20.0/24,192.168.70.0/24
+EnvironmentFile=-%h/.config/synergia/gateway.env
 Environment=SYNERGIA_ALERTS=0
 ExecStart=%h/Synergia-CLI/deploy/run-gateway.sh
 Restart=on-failure

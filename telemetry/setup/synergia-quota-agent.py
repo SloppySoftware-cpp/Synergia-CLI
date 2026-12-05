@@ -50,10 +50,11 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 SCHEMA = 1
-AGENT_VERSION = "2.1.0"
+AGENT_VERSION = "2.2.0"
 DISCLOSURE_VERSION = "2026-12-04"
 _KIND = re.compile(r"^[a-z0-9_.:-]{1,40}$")
 # Force telemetry off for the probe so it never inflates OTel session counts.
@@ -66,6 +67,14 @@ _PROBE_SETTINGS = json.dumps({"env": {
 
 class AgentError(RuntimeError):
     pass
+
+
+class NetworkError(AgentError):
+    """The server could not be reached (safe to retry)."""
+
+
+class TlsError(AgentError):
+    """The server did not present the expected certificate (never retried)."""
 
 
 def _run(cmd, timeout):
@@ -326,8 +335,103 @@ def http(method, url, body=None, token=None, ca_file=None, timeout=30):
             detail = ""
         return exc.code, {"detail": detail or exc.reason}
     except urllib.error.URLError as exc:
-        raise AgentError(f"Server unreachable at {url.split('/ingest')[0]}: {exc.reason}. "
-                         "Is the SSH tunnel or network path up?")
+        base = url.split("/ingest")[0]
+        if isinstance(exc.reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(exc.reason):
+            raise TlsError(f"Security check failed: {base} did not present the Synergia server certificate. "
+                           "Do not continue; tell your Synergia administrator.")
+        raise NetworkError(f"Could not reach the Synergia server at {base} ({exc.reason}).")
+    except (TimeoutError, ConnectionError, OSError) as exc:  # socket timeouts during read
+        raise NetworkError(f"Could not reach the Synergia server at {url.split('/ingest')[0]} ({exc}).")
+
+
+RETRY_DELAYS = (5, 15)
+
+
+def http_retry(method, url, body=None, token=None, ca_file=None, timeout=30, delays=RETRY_DELAYS, quiet=False):
+    """http() with retries for network failures and busy servers. TLS failures are never retried."""
+    for attempt in range(len(delays) + 1):
+        try:
+            code, resp = http(method, url, body, token=token, ca_file=ca_file, timeout=timeout)
+            if code not in (429, 502, 503, 504) or attempt == len(delays):
+                return code, resp
+            reason = f"server busy (HTTP {code})"
+        except NetworkError as exc:
+            if attempt == len(delays):
+                raise
+            reason = str(exc)
+        if not quiet:
+            print(f"  {reason} Retrying in {delays[attempt]} s...")
+        time.sleep(delays[attempt])
+    raise NetworkError("unreachable")  # not reached
+
+
+def _local_ip_for(server):
+    """The local address this computer uses to reach the server (no packets sent)."""
+    host = urllib.parse.urlsplit(server).hostname or ""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((host, 443))
+            return s.getsockname()[0]
+    except OSError:
+        return None
+
+
+def _network_hint(server, networks):
+    import ipaddress
+    ip = _local_ip_for(server)
+    nets = [n.strip() for n in (networks or "").split(",") if n.strip()]
+    lines = ["", "", "What to do:"]
+    inside = None
+    if ip and nets:
+        try:
+            inside = any(ipaddress.ip_address(ip) in ipaddress.ip_network(n, strict=False) for n in nets)
+        except ValueError:
+            inside = None
+    if ip:
+        lines.append(f"  * This computer's address is {ip}"
+                     + ("" if inside is None else " (an office network address)." if inside
+                        else " (not an office network address)."))
+    if nets:
+        lines.append(f"  * Synergia accepts computers on the office networks: {', '.join(nets)}.")
+    if inside is False:
+        lines.append("  * Connect to the office network (cable or office Wi-Fi), then run the setup again.")
+    else:
+        lines.append("  * Check you are at the office and connected, then run the setup again in a few minutes.")
+        lines.append("  * If it keeps failing, send this message to your Synergia administrator.")
+    lines.append("Nothing was changed on this computer and your setup file can be used again.")
+    return "\n".join(lines)
+
+
+def cmd_preflight(args, paths):
+    """Before the disclosure: Claude Code signed in, server reachable over verified HTTPS, invitation valid."""
+    server = _check_server(args.server)
+    ident = read_identity(args.claude, args.timeout)
+    print(f"  OK  Claude Code is signed in as {ident['email']} (plan: {ident['subscription_type'] or 'unknown'})")
+    cfg = load_config(paths)
+    token = os.environ.get("SYNERGIA_ENROLL_TOKEN", "").strip()
+    if cfg.get("server") and load_credential(paths):
+        token = ""  # already enrolled: only check the connection
+    body = {"token": token, "email": ident["email"] if token else "",
+            "host": {"hostname": socket.gethostname().split(".")[0][:63],
+                                     "os": {"Windows": "windows", "Darwin": "macos"}.get(platform.system(), "linux")}}
+    try:
+        code, resp = http_retry("POST", server + "/ingest/v1/preflight", body, ca_file=args.ca_file, timeout=15)
+    except TlsError:
+        raise
+    except NetworkError as exc:
+        raise AgentError(str(exc) + _network_hint(server, args.networks))
+    if code == 403 and "network" in str(resp.get("detail", "")).lower():
+        raise AgentError(str(resp.get("detail")) + _network_hint(server, args.networks))
+    if code in (401, 403, 410):
+        raise AgentError(str(resp.get("detail") or "The invitation in this setup file is not valid."))
+    if code != 200:
+        raise AgentError(f"The Synergia server answered HTTP {code}: {resp.get('detail', '')}")
+    print(f"  OK  Connected securely to the Synergia server ({server})")
+    if resp.get("employee"):
+        state = "valid" if resp.get("invitation") == "valid" else "resuming an interrupted setup"
+        print(f"  OK  Invitation for {resp['employee']} ({state})")
+    return 0
+
 
 
 def cmd_enroll(args, paths):
@@ -370,7 +474,7 @@ def cmd_enroll(args, paths):
         "consent": {"granted": True, "disclosure_version": DISCLOSURE_VERSION},
         "agent_version": AGENT_VERSION,
     }
-    code, resp = http("POST", server + "/ingest/v1/enroll", body, ca_file=args.ca_file)
+    code, resp = http_retry("POST", server + "/ingest/v1/enroll", body, ca_file=args.ca_file)
     if code != 200:
         raise AgentError(f"Enrollment refused (HTTP {code}): {resp.get('detail')}")
     _atomic_write(paths.credential, resp["credential"], private=True)
@@ -419,7 +523,8 @@ def cmd_report(args, paths):
     if cfg.get("email") and obs["subject"]["email"] != cfg["email"]:
         raise AgentError(f"Claude Code is now signed in as {obs['subject']['email']}, not the enrolled "
                          f"account. Nothing was sent.")
-    code, resp = http("POST", cfg["server"] + "/ingest/v1/quota", obs, token=cred, ca_file=cfg.get("ca_file"))
+    code, resp = http_retry("POST", cfg["server"] + "/ingest/v1/quota", obs, token=cred, ca_file=cfg.get("ca_file"),
+                            delays=(5,), quiet=getattr(args, "quiet", False))
     if code not in (200, 201):
         raise AgentError(f"Server rejected the report (HTTP {code}): {resp.get('detail')}")
     cfg["last_report_at"] = obs["observed_at"]
@@ -578,8 +683,8 @@ def cmd_verify_telemetry(args, paths):
                   + (" and your Claude account was linked." if st.get("account_uuid_bound") else "."))
             return 0
         time.sleep(3)
-    raise AgentError("No telemetry arrived within the wait time. Run 'status', check the tunnel or network "
-                     "path, and that ~/.claude/settings.json contains the Synergia settings.")
+    raise AgentError("No telemetry has arrived yet. Usage data will start flowing the next time Claude Code is "
+                     "restarted; the dashboard shows when it arrives.")
 
 
 def cmd_status(args, paths):
@@ -641,7 +746,7 @@ COMMANDS = {
     "enroll": cmd_enroll, "report": cmd_report, "otel-headers": cmd_otel_headers,
     "configure-otel": cmd_configure_otel, "unconfigure-otel": cmd_unconfigure_otel,
     "verify-telemetry": cmd_verify_telemetry, "status": cmd_status, "rotate": cmd_rotate,
-    "uninstall": cmd_uninstall,
+    "uninstall": cmd_uninstall, "preflight": cmd_preflight,
 }
 
 
@@ -658,9 +763,10 @@ def main_enrolled(argv):
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--json", action="store_true")
     p.add_argument("--keep-server-access", action="store_true")
+    p.add_argument("--networks", default="", help="Approved office networks, for diagnostics (preflight).")
     args = p.parse_args(argv)
-    if args.command == "enroll" and not args.server:
-        p.error("enroll needs --server")
+    if args.command in ("enroll", "preflight") and not args.server:
+        p.error(f"{args.command} needs --server")
     try:
         return COMMANDS[args.command](args, Paths())
     except AgentError as exc:

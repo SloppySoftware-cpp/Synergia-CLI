@@ -15,7 +15,7 @@ from contextlib import contextmanager
 
 log = logging.getLogger("synergia.db")
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # Portable DDL (PostgreSQL and SQLite >= 3.35).
 DDL = [
@@ -51,7 +51,13 @@ DDL = [
         expires_at BIGINT NOT NULL,
         used_at BIGINT,
         revoked_at BIGINT,
-        created_by TEXT NOT NULL DEFAULT '')""",
+        created_by TEXT NOT NULL DEFAULT '',
+        downloaded_at BIGINT,
+        last_seen_at BIGINT,
+        last_seen_ip TEXT NOT NULL DEFAULT '',
+        used_hostname TEXT NOT NULL DEFAULT '',
+        last_error TEXT NOT NULL DEFAULT '',
+        last_error_at BIGINT)""",
     "CREATE INDEX IF NOT EXISTS ix_inv_emp ON invitations (employee_id)",
     """CREATE TABLE IF NOT EXISTS credentials (
         id TEXT PRIMARY KEY,
@@ -113,6 +119,18 @@ DDL = [
         resolved_at BIGINT)""",
     "CREATE INDEX IF NOT EXISTS ix_alert_at ON alert_events (at)",
 ]
+
+# In-place upgrades for databases created with an older schema (fresh ones get the DDL above).
+UPGRADES = {
+    2: [
+        "ALTER TABLE invitations ADD COLUMN downloaded_at BIGINT",
+        "ALTER TABLE invitations ADD COLUMN last_seen_at BIGINT",
+        "ALTER TABLE invitations ADD COLUMN last_seen_ip TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE invitations ADD COLUMN used_hostname TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE invitations ADD COLUMN last_error TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE invitations ADD COLUMN last_error_at BIGINT",
+    ],
+}
 
 
 class Database:
@@ -230,6 +248,14 @@ class Database:
             if row is None:
                 t.execute("INSERT INTO schema_meta (key, value) VALUES ('version', ?)",
                           (str(SCHEMA_VERSION),))
+            else:
+                current = int(row["value"])
+                for version in range(current + 1, SCHEMA_VERSION + 1):
+                    for stmt in UPGRADES.get(version, []):
+                        t.execute(stmt)
+                    log.info("Database upgraded to schema v%s.", version)
+                if current < SCHEMA_VERSION:
+                    t.execute("UPDATE schema_meta SET value = ? WHERE key = 'version'", (str(SCHEMA_VERSION),))
         log.info("Database ready (%s, schema v%s).", self.kind, SCHEMA_VERSION)
 
     def ping(self) -> bool:

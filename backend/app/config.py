@@ -68,6 +68,12 @@ class Settings:
         # self-signed gateway certificate). Empty when the certificate is issued by a CA
         # that employee machines already trust.
         self.ingest_trust_file = os.environ.get("SYNERGIA_INGEST_TRUST_FILE", "").strip()
+        # Approved office networks for employee machines (gateway.env, written by
+        # deploy/provision-server.sh). Read here for readiness checks and installer diagnostics.
+        self.gateway_allowed_cidrs = [c.strip() for c in
+                                      os.environ.get("SYNERGIA_GATEWAY_ALLOWED_CIDRS", "").split(",") if c.strip()]
+        self.provision_state_file = os.environ.get(
+            "SYNERGIA_PROVISION_STATE", os.path.expanduser("~/.config/synergia/provision-state.json"))
         self.gateway_internal_url = os.environ.get(
             "SYNERGIA_GATEWAY_INTERNAL_URL", "http://127.0.0.1:8787").rstrip("/")
         self.collector_otlp_url = os.environ.get(

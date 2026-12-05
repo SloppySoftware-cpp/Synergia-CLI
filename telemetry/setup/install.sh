@@ -24,6 +24,7 @@ SYNERGIA_TOKEN_DEFAULT="__SYNERGIA_TOKEN__"
 SYNERGIA_AGENT_SHA256="__SYNERGIA_AGENT_SHA256__"
 SYNERGIA_AGENT_B64="__SYNERGIA_AGENT_B64__"
 SYNERGIA_TRUST_B64="__SYNERGIA_TRUST_B64__"
+SYNERGIA_NETWORKS="__SYNERGIA_NETWORKS__"
 
 ACTION="install"
 SERVER="${SYNERGIA_SERVER:-}"
@@ -47,13 +48,14 @@ done
 
 say()  { printf '\n==> %s\n' "$*"; }
 ok()   { printf '    OK  %s\n' "$*"; }
-die()  { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
+die()  { printf '\nERROR: %s\n' "$*" >&2; printf '\nSetup did not finish. Fix the problem above and run the same file again.\n' >&2; exit 1; }
 
 [[ "$SYNERGIA_SERVER_DEFAULT" == __SYNERGIA* ]] && SYNERGIA_SERVER_DEFAULT=""
 [[ "$SYNERGIA_TOKEN_DEFAULT" == __SYNERGIA* ]] && SYNERGIA_TOKEN_DEFAULT=""
 [[ "$SYNERGIA_AGENT_SHA256" == __SYNERGIA* ]] && SYNERGIA_AGENT_SHA256=""
 [[ "$SYNERGIA_AGENT_B64" == __SYNERGIA* ]] && SYNERGIA_AGENT_B64=""
 [[ "$SYNERGIA_TRUST_B64" == __SYNERGIA* ]] && SYNERGIA_TRUST_B64=""
+[[ "$SYNERGIA_NETWORKS" == __SYNERGIA* ]] && SYNERGIA_NETWORKS=""
 SERVER="${SERVER:-$SYNERGIA_SERVER_DEFAULT}"
 SERVER="${SERVER%/}"
 export SYNERGIA_ENROLL_TOKEN="${SYNERGIA_ENROLL_TOKEN:-$SYNERGIA_TOKEN_DEFAULT}"
@@ -234,24 +236,34 @@ case "$ACTION" in
     check_prereqs
     install_agent
     use_embedded_trust
-    say "Verifying your Claude account and enrolling"
     if [[ -z "$SERVER" ]]; then
       SERVER="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("server",""))' "$BASE/config.json" 2>/dev/null || true)"
     fi
     [[ -n "$SERVER" ]] || die "Pass --server URL (from your enrollment invitation)."
+    say "Checking your Claude account and the connection to Synergia"
+    agent preflight --server "$SERVER" ${CA_FILE:+--ca-file "$CA_FILE"} --networks "$SYNERGIA_NETWORKS" \
+      || die "The checks above failed; nothing was changed."
+    say "Monitoring authorization"
     agent enroll --server "$SERVER" ${CA_FILE:+--ca-file "$CA_FILE"} ${ACCEPT[@]+"${ACCEPT[@]}"}
     say "Configuring Claude Code telemetry (metrics only)"
     agent configure-otel
     say "Sending the first quota report"
     agent report
+    TELEMETRY_OK="skipped"
     if [[ $TELEMETRY_CHECK -eq 1 ]]; then
       say "Checking that telemetry reaches the server (one zero-token Claude Code session)"
-      agent verify-telemetry --wait 90
+      if agent verify-telemetry --wait 90; then TELEMETRY_OK="confirmed"
+      else TELEMETRY_OK="not confirmed yet (it starts after Claude Code restarts)"; fi
     fi
     install_scheduler
     save_installer
     if [[ "$CA_FILE" == "$BASE/server-trust-install.pem" ]]; then rm -f "$CA_FILE"; fi
     say "Installation complete"
+    echo "    OK  Connected securely to $SERVER"
+    echo "    OK  Monitoring authorized and this computer enrolled"
+    echo "    OK  First subscription-limits report sent"
+    echo "    --  Usage telemetry: $TELEMETRY_OK"
+    echo "    OK  Reports every 15 minutes in the background"
     echo "    Restart any open Claude Code sessions to start sending telemetry."
     echo "    Status: bash \"$BASE/bin/synergia-install.sh\" status    Remove: bash \"$BASE/bin/synergia-install.sh\" uninstall"
     ;;

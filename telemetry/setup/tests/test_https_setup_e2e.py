@@ -28,7 +28,7 @@ os.environ.update({"SYNERGIA_DATA_DIR": TMP + "/data", "SYNERGIA_DATABASE_URL": 
                    "SYNERGIA_ENV": "production",
                    "SYNERGIA_COLLECTOR_OTLP_URL": f"http://127.0.0.1:{COLLECTOR}", "SYNERGIA_API_KEYS": "a:admin",
                    "SYNERGIA_PUBLIC_INGEST_URL": SERVER, "SYNERGIA_INGEST_TRUST_FILE": CERT,
-                   "SYNERGIA_GATEWAY_ALLOWED_CIDRS": "192.168.70.0/24"})
+                   "SYNERGIA_GATEWAY_ALLOWED_CIDRS": "192.168.20.0/24,192.168.70.0/24"})
 sys.path.insert(0, REPO + "/backend")
 
 got = []
@@ -95,8 +95,9 @@ check("not trusted without the pin (verification on)", not sys_ok)
 e1, t1 = employee("Synthetic Https", "synthetic.https@example.com")
 name, body = onboarding.render_package("linux", token=t1)
 check("setup file name", name == "synergia-setup.sh")
-check("setup file embeds server, token, agent and pin",
-      SERVER in body and t1 in body and "SYNERGIA_AGENT_B64=\"IyEv" in body and "SYNERGIA_TRUST_B64=\"LS0t" in body)
+check("setup file embeds server, token, agent, pin and approved networks",
+      SERVER in body and t1 in body and "SYNERGIA_AGENT_B64=\"IyEv" in body and "SYNERGIA_TRUST_B64=\"LS0t" in body
+      and 'SYNERGIA_NETWORKS="192.168.20.0/24,192.168.70.0/24"' in body)
 check("no SSH tunnel step", onboarding.tunnel_command() is None and "SSH" not in " ".join(onboarding.instructions("windows")))
 corp_ca = f"{TMP}/rogue/gateway.pem"  # stands in for an existing corporate CA bundle
 h1 = home("h1", {"NODE_EXTRA_CA_CERTS": corp_ca})
@@ -104,6 +105,10 @@ setup = h1 + "/Downloads/synergia-setup.sh"
 open(setup, "w").write(body)
 rc, out = run(h1, setup, ["--accept-disclosure"], "synthetic.https@example.com")
 check("employee runs one file: install completes over HTTPS", rc == 0 and "Installation complete" in out, out)
+check("preflight verified account, TLS and invitation before the disclosure",
+      out.index("Connected securely") < out.index("DISCLOSURE") and "Invitation for Synthetic Https (valid)" in out
+      and "signed in as synthetic.https@example.com" in out, out)
+check("success summary shown", "OK  First subscription-limits report sent" in out and "Reports every 15 minutes" in out, out)
 check("telemetry verified through HTTPS", "Telemetry verified" in out, out)
 agent_home = h1 + "/.config/synergia-agent"
 cfg = json.load(open(agent_home + "/config.json"))
@@ -142,6 +147,67 @@ rc, out = run(h2, mitm, ["--accept-disclosure"], "synthetic.mitm@example.com")
 check("server with a different certificate refused; nothing enrolled",
       rc != 0 and store.active_credential(e2["id"]) is None and "certificate" in out.lower(), out)
 check("token not consumed by the refused attempt", store.redeem_invitation(t2)[0] is not None)
+
+# ---------------------------------------------------------------- network failure, then retry
+e4, t4 = employee("Synthetic Retry", "synthetic.retry@example.com")
+h4 = home("h4")
+_, body4 = onboarding.render_package("linux", token=t4)
+down = h4 + "/Downloads/synergia-setup.sh"
+open(down, "w").write(body4.replace(SERVER, "https://127.0.0.1:18849"))   # nothing listens there
+t0 = time.time()
+rc, out = run(h4, down, ["--accept-disclosure"], "synthetic.retry@example.com")
+check("server unreachable: retried, then a clear message; nothing changed",
+      rc != 0 and out.count("Retrying in") == 2 and "Could not reach the Synergia server" in out
+      and "can be used again" in out and "DISCLOSURE" not in out and time.time() - t0 >= 20, out)
+check("unreachable attempt did not use the invitation", store.redeem_invitation(t4)[0] is not None)
+open(down, "w").write(body4)
+rc, out = run(h4, down, ["--accept-disclosure", "--no-telemetry-check"], "synthetic.retry@example.com")
+check("same file works once the network is back", rc == 0 and "Installation complete" in out, out)
+
+# ---------------------------------------------------------------- real office address (192.168.70.32)
+import socket as _s
+LAN_IP = "192.168.70.32"
+try:
+    with _s.socket() as probe:
+        probe.bind((LAN_IP, 0))
+    lan = True
+except OSError:
+    lan = False
+if lan:
+    from app import gateway as gwmod
+    LAN_PORT = 18845
+    subprocess.run(["bash", REPO + "/deploy/tls/make-gateway-cert.sh", "--ip", LAN_IP, "--out", f"{TMP}/lan"],
+                   check=True, capture_output=True)
+    srv = uvicorn.Server(uvicorn.Config(app, host=LAN_IP, port=LAN_PORT, log_level="warning", lifespan="off",
+                                        ssl_certfile=f"{TMP}/lan/gateway.pem", ssl_keyfile=f"{TMP}/lan/gateway.key"))
+    threading.Thread(target=srv.run, daemon=True).start()
+    while not srv.started: time.sleep(0.1)
+    LAN_SERVER = f"https://{LAN_IP}:{LAN_PORT}"
+    import base64 as _b64
+    e5, t5 = employee("Synthetic Office", "synthetic.office@example.com")
+    h5 = home("h5")
+    _, body5 = onboarding.render_package("linux", token=t5)
+    pem = open(f"{TMP}/lan/gateway.pem").read()
+    body5 = (body5.replace(SERVER, LAN_SERVER)
+             .replace(_b64.b64encode(onboarding.trust_pem().encode()).decode(), _b64.b64encode(pem.encode()).decode()))
+    f5 = h5 + "/Downloads/synergia-setup.sh"
+    open(f5, "w").write(body5)
+    saved = gwmod.ALLOWED_NETS
+    gwmod.ALLOWED_NETS = gwmod._parse_cidrs("192.168.20.0/24")          # this computer's subnet not approved
+    rc, out = run(h5, f5, ["--accept-disclosure", "--no-telemetry-check"], "synthetic.office@example.com")
+    check("computer outside approved networks: clear message with its address, nothing enrolled",
+          rc != 0 and "not on an approved office network" in out and LAN_IP in out and "192.168.20.0/24" in out
+          and "DISCLOSURE" not in out and store.redeem_invitation(t5)[0] is not None, out)
+    gwmod.ALLOWED_NETS = gwmod._parse_cidrs("192.168.20.0/24,192.168.70.0/24")
+    rc, out = run(h5, f5, ["--accept-disclosure", "--no-telemetry-check"], "synthetic.office@example.com")
+    check("from 192.168.70.0/24 (real non-loopback address): enrolled over HTTPS",
+          rc == 0 and "Installation complete" in out and store.get_employee(e5["id"])["status"] == "active", out)
+    check("the server's own address is not counted as office-computer evidence",
+          "192.168.70.0/24" not in (store.kv_get("gateway_seen", {}) or {}))
+    gwmod.ALLOWED_NETS = saved
+    srv.should_exit = True
+else:
+    print("  skipped: 192.168.70.32 not on this host")
 
 # ---------------------------------------------------------------- Windows one-file setup
 e3, t3 = employee("Synthetic Windows", "synthetic.win@example.com", "windows")

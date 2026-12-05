@@ -2,6 +2,7 @@
 
 Routes (nothing else is served; no docs, no data reads):
   GET  /healthz                      liveness only
+  POST /ingest/v1/preflight          installer check: network, TLS, invitation (does not consume it)
   POST /ingest/v1/enroll             single-use enrollment token -> reporter credential
   POST /ingest/v1/quota              actual quota observation      (Bearer reporter credential)
   POST /api/quota/observations       same, legacy path for older agents
@@ -91,12 +92,56 @@ def source_allowed(host: str | None, nets: list | None = None) -> bool:
     return any(ip in n for n in nets)
 
 
+REFUSAL_LOG_S = 600       # audit a refused address at most once per 10 minutes
+SEEN_UPDATE_S = 60        # record "reached from approved network" at most once a minute per network
+RETRY_WINDOW_S = 900      # a just-used invitation may be re-sent from the same computer for 15 minutes
+_refused_at: dict = {}
+_seen_at: dict = {}
+
+
+def _network_of(host: str):
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    return next((n for n in ALLOWED_NETS if ip in n), None)
+
+
+def _approved_text() -> str:
+    return ", ".join(map(str, ALLOWED_NETS)) or "none configured"
+
+
 @app.middleware("http")
 async def _source_filter(request: Request, call_next):
     host = request.client.host if request.client else None
+    now = time.time()
     if not source_allowed(host):
         log.warning("refused connection from non-approved network %s", host)
-        return JSONResponse(status_code=403, content={"detail": "Network not approved for Synergia ingestion."})
+        key = host or "unknown"
+        if now - _refused_at.get(key, 0) > REFUSAL_LOG_S:
+            _refused_at[key] = now
+            try:  # diagnostics for the admin dashboard; never block the response on it
+                store.audit(f"ip:{key}", "gateway.network_refused", "", {"ip": key, "path": request.url.path}, key)
+            except Exception:  # noqa: BLE001
+                log.exception("could not record refused connection")
+        return JSONResponse(status_code=403, content={
+            "detail": f"Your computer ({key}) is not on an approved office network ({_approved_text()}). "
+                      "Connect to the office network and run the setup again.",
+            "code": "network_not_approved", "client_ip": key})
+    server_host = (request.scope.get("server") or ("", 0))[0]
+    # A request from the server's own address (health checks, provisioning) is not evidence
+    # that an office computer can get through the firewall.
+    net = _network_of(host) if host and host != server_host else None
+    if net is not None and now - _seen_at.get(str(net), 0) > SEEN_UPDATE_S:
+        _seen_at[str(net)] = now
+        try:
+            seen = store.kv_get("gateway_seen", {}) or {}
+            seen[str(net)] = {"at": int(now), "ip": host}
+            store.kv_set("gateway_seen", seen)
+        except Exception:  # noqa: BLE001
+            log.exception("could not record network activity")
     return await call_next(request)
 ingest = Depends(require_ingest())
 
@@ -125,12 +170,69 @@ async def healthz():
 
 
 # ---------------------------------------------------------------- enrollment
+_INVITE_HELP = {
+    "used": "This setup file was already used. If this computer is not connected, ask your administrator "
+            "for a new setup file.",
+    "expired": "This setup file has expired (setup files work for 24 hours). Ask your administrator for a new one.",
+    "revoked": "This setup file was replaced or cancelled. Ask your administrator for the latest one.",
+}
+
+
+@app.post("/ingest/v1/preflight")
+async def preflight(request: Request):
+    """Installer connectivity check before the disclosure. Does not consume the invitation."""
+    ip = client_ip(request)
+    if not limiter.allow(f"preflight:{ip}", 30):
+        raise HTTPException(status_code=429, detail="Too many attempts; wait a minute and run the setup again.")
+    body = json.loads((await _body(request, MAX_JSON_BYTES)) or b"{}")
+    token = str(body.get("token") or "")
+    hostname = str((body.get("host") or {}).get("hostname") or "")[:63]
+    net = _network_of(ip)
+    out = {"gateway": "ok", "client_ip": ip, "network": str(net) if net else ("loopback" if ip.startswith("127.") else None),
+           "server_time": int(time.time())}
+    if not token:
+        return out
+    inv = store.find_invitation(token)
+    if not inv:
+        raise HTTPException(status_code=401, detail="This setup file's invitation is not valid. "
+                                                    "Ask your administrator for a new setup file.")
+    emp = store.get_employee(inv["employee_id"])
+    if not emp or emp["status"] == "offboarded":
+        raise HTTPException(status_code=410, detail="This enrollment is no longer active.")
+    store.note_invitation(inv["id"], seen_ip=ip)
+    now = int(time.time())
+    if inv["revoked_at"]:
+        state = "revoked"
+    elif inv["used_at"]:
+        retry_ok = (now - inv["used_at"] <= RETRY_WINDOW_S and hostname
+                    and (inv.get("used_hostname") or "") == hostname)
+        state = "retry" if retry_ok else "used"
+    elif inv["expires_at"] < now:
+        state = "expired"
+    else:
+        state = "valid"
+    if state in _INVITE_HELP:
+        raise HTTPException(status_code=410, detail=_INVITE_HELP[state])
+    email = str(body.get("email") or "").strip().lower()
+    if email and email != (emp["email"] or ""):
+        store.note_invitation(inv["id"], error="email_mismatch")
+        raise HTTPException(status_code=403, detail=f"Claude Code on this computer is signed in as {email}, but this "
+                            "setup file is for a different account. In Claude Code run /logout, sign in with your "
+                            "own work account, then run the same setup file again.")
+    out.update({"invitation": state, "employee": emp["full_name"], "expires_at": inv["expires_at"]})
+    return out
+
+
 @app.post("/ingest/v1/enroll")
 async def enroll(body: EnrollExchange, request: Request):
     ip = client_ip(request)
     if not limiter.allow(f"enroll:{ip}", 10):
         raise HTTPException(status_code=429, detail="Too many enrollment attempts; wait a minute.")
     inv, reason = store.redeem_invitation(body.token)
+    if not inv and reason == "used":
+        retry = await _retry_enrollment(body, ip)
+        if retry is not None:
+            return retry
     if not inv:
         store.audit(f"ip:{ip}", "enroll.rejected", "", {"reason": reason}, ip)
         code = 410 if reason in ("used", "expired", "revoked") else 401
@@ -140,9 +242,27 @@ async def enroll(body: EnrollExchange, request: Request):
     if not emp or emp["status"] == "offboarded":
         raise HTTPException(status_code=410, detail="This enrollment is no longer active.")
 
+    store.note_invitation(inv["id"], seen_ip=ip)
+    _check_identity(body, emp, ip, inv["id"])
+    ident = body.identity
+    try:
+        token, cred = store.consume_invitation_and_issue(inv, settings.credential_ttl_days, {
+            "disclosure_version": body.consent.disclosure_version,
+            "org_id": ident.org_id, "subscription_type": ident.subscription_type,
+            "os": body.host.os, "hostname": body.host.hostname,
+        })
+    except ValueError:
+        raise HTTPException(status_code=410, detail="Enrollment token already used.")
+    store.audit(f"enroll:{emp['id']}", "enroll.completed", emp["id"],
+                {"credential": cred["id"], "os": body.host.os, "agent": body.agent_version}, ip)
+    return _enroll_response(token, cred, emp)
+
+
+def _check_identity(body: EnrollExchange, emp: dict, ip: str, inv_id: str) -> None:
     def deny(reason_code: str, msg: str, status: int = 403):
         store.audit(f"enroll:{emp['id']}", "enroll.identity_rejected", emp["id"], {"reason": reason_code}, ip)
         store.record_rejection(emp["id"], f"enroll:{reason_code}")
+        store.note_invitation(inv_id, error=reason_code)
         raise HTTPException(status_code=status, detail=msg)
 
     ident = body.identity
@@ -156,16 +276,28 @@ async def enroll(body: EnrollExchange, request: Request):
         deny("domain", "This email domain is not allowed for enrollment.")
     if settings.org_id and ident.org_id != settings.org_id:
         deny("org_mismatch", "The signed-in Claude account is not a member of the configured organization.")
-    try:
-        token, cred = store.consume_invitation_and_issue(inv, settings.credential_ttl_days, {
-            "disclosure_version": body.consent.disclosure_version,
-            "org_id": ident.org_id, "subscription_type": ident.subscription_type,
-            "os": body.host.os, "hostname": body.host.hostname,
-        })
-    except ValueError:
-        raise HTTPException(status_code=410, detail="Enrollment token already used.")
-    store.audit(f"enroll:{emp['id']}", "enroll.completed", emp["id"],
-                {"credential": cred["id"], "os": body.host.os, "agent": body.agent_version}, ip)
+
+
+async def _retry_enrollment(body: EnrollExchange, ip: str):
+    """Same computer re-sends a just-used token (lost response): issue a fresh credential."""
+    inv = store.find_invitation(body.token)
+    if not inv:
+        return None
+    emp = store.get_employee(inv["employee_id"])
+    if not emp or emp["status"] != "active":
+        return None
+    _check_identity(body, emp, ip, inv["id"])
+    issued = store.reissue_after_retry(inv, settings.credential_ttl_days, RETRY_WINDOW_S, body.host.hostname)
+    if not issued:
+        return None
+    token, cred = issued
+    store.note_invitation(inv["id"], seen_ip=ip)
+    store.audit(f"enroll:{emp['id']}", "enroll.retry_reissued", emp["id"],
+                {"credential": cred["id"], "os": body.host.os}, ip)
+    return _enroll_response(token, cred, emp)
+
+
+def _enroll_response(token: str, cred: dict, emp: dict) -> JSONResponse:
     return JSONResponse(headers=NO_STORE, content={
         "credential": token,
         "credential_id": cred["id"],

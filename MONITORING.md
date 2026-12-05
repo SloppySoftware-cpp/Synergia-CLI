@@ -177,6 +177,37 @@ systemctl --user daemon-reload && systemctl --user enable --now synergia-gateway
 systemctl --user restart synergia-api
 ```
 
+### One-time server provisioning (no networking work per employee)
+
+```bash
+deploy/provision-server.sh            # run once in a terminal on the server; asks for sudo once
+```
+
+It is idempotent: run it again after every `git pull`, redeploy or change, and it only fixes what
+drifted. It:
+
+1. Merges the approved office networks: existing entries + INGSOL defaults (`192.168.20.0/24`,
+   `192.168.70.0/24`, subject to IT approval) + any `--network CIDR`. Only private ranges of /16 or
+   smaller are accepted, so the gateway can never be opened to unrestricted networks. Entries are
+   never removed.
+2. Creates the pinned gateway certificate if it is missing (never replaces it silently).
+3. Writes `~/.config/synergia/gateway.env` (networks, HTTPS listener) and the public URL in
+   `backend.env`, preserving every other line. These files live outside the repository, so updates
+   and redeploys keep them.
+4. Installs and enables the `synergia-api` / `synergia-gateway` user units (with lingering, so they
+   start at boot). The repo units carry the same INGSOL defaults; `gateway.env` overrides them.
+5. Adds one ufw rule per approved network: `allow proto tcp from <network> to 192.168.70.32 port
+   8443`. Existing and unrelated rules are untouched; ufw is never enabled, disabled or reset. Without
+   a terminal (or sudo) it prints the exact commands for IT instead.
+6. Restarts the services only if something changed, verifies HTTPS with the pin and that the admin
+   API, PostgreSQL, Prometheus, Grafana and the collector are still loopback-only, and records the
+   result in `~/.config/synergia/provision-state.json`.
+
+The dashboard's **Onboarding readiness** panel (Enrollment and Settings) shows the result: gateway,
+certificate, approved networks, firewall, real connections per office network, and computers that
+were refused because they were outside the approved networks. Adding a new office subnet later:
+`deploy/provision-server.sh --network 192.168.30.0/24`. Individual employee IPs are never listed.
+
 ### Network path
 
 **Current: HTTPS on the office network (no SSH for employees).** The gateway runs two listeners
@@ -184,7 +215,7 @@ in one process (`deploy/synergia-gateway.service`):
 
 | Listener | Purpose |
 |---|---|
-| `https://192.168.70.32:8443` | Employee machines. TLS, approved source networks only (`SYNERGIA_GATEWAY_ALLOWED_CIDRS=192.168.70.0/24`; others get 403). |
+| `https://192.168.70.32:8443` | Employee machines. TLS, approved office networks only (`SYNERGIA_GATEWAY_ALLOWED_CIDRS`, default `192.168.20.0/24,192.168.70.0/24`); others get 403 with their address and the approved networks. |
 | `http://127.0.0.1:8787` | Loopback only: API health checks, agents on this server, SSH-tunnel fallback. |
 
 Only enroll, quota, metrics, status, rotate, deactivate and installer downloads are served; the
@@ -212,9 +243,8 @@ Settings in `backend.env`: `SYNERGIA_PUBLIC_INGEST_URL=https://192.168.70.32:844
 
 **Approvals still needed** (no root access was used or requested):
 
-1. **Firewall.** ufw is active with default `DROP`; 8443 is not open. IT runs:
-   `sudo ufw allow from 192.168.70.0/24 to any port 8443 proto tcp comment 'Synergia ingestion'`.
-   Add other employee subnets (e.g. Wi-Fi) to both the rule and `SYNERGIA_GATEWAY_ALLOWED_CIDRS`.
+1. **Firewall (once).** ufw is active with default `DROP`. Run `deploy/provision-server.sh` in a
+   terminal on the server (sudo password once), or IT runs the two `ufw allow` commands it prints.
 2. **Fixed address.** 192.168.70.32 is a DHCP lease (`dynamic`). Reserve it on the DHCP server
    (router 192.168.70.1); the pinned certificate and every setup file depend on it.
 3. **Approved certificate and DNS (production).** Preferred: a DNS name such as
@@ -260,13 +290,17 @@ that one employee's unused quota can be used by another.
 
 ### Verification status
 
-- Automated: `backend/test_api.py` (34), `backend/test_enrollment.py` (100, SQLite and PostgreSQL),
+- Automated: `backend/test_api.py` (34), `backend/test_enrollment.py` (129, SQLite and PostgreSQL),
   `telemetry/setup/tests/test_installer_e2e.py` (26, synthetic Claude CLI, two synthetic employees),
-  `telemetry/setup/tests/test_https_setup_e2e.py` (27, one-file setup over pinned HTTPS, MITM refusal,
-  Windows `.cmd` structure).
-- Live: a synthetic employee enrolled through `https://192.168.70.32:8443` with the production
-  database (register, one-file setup, quota report, status, uninstall, purge); real Claude Code
-  accepted the pinned certificate via `NODE_EXTRA_CA_CERTS` in a local probe.
+  `telemetry/setup/tests/test_https_setup_e2e.py` (35, one-file setup over pinned HTTPS, MITM refusal,
+  network failure and retry, refused/approved office address, Windows `.cmd` structure).
+- Live: synthetic employees enrolled through `https://192.168.70.32:8443` with the production
+  database (register, download, wrong account refused before the disclosure and shown on the
+  dashboard, enrollment, quota report, uninstall, purge); real Claude Code accepted the pinned
+  certificate via `NODE_EXTRA_CA_CERTS` in a local probe.
+- Network: from the server's real 192.168.70.32 address, refused while its subnet was not approved
+  (clear message, invitation kept) and enrolled once it was; 192.168.20.0/24 is covered by tests
+  with simulated clients only (no machine on that subnet was available).
 - Not yet verified: a connection from another office machine (blocked by the firewall until the
   rule is added), a real employee enrollment, a second real account, `Synergia-Setup.cmd` on real
   Windows (PowerShell parse-checked only), `install.sh` on real macOS, and a host reboot.

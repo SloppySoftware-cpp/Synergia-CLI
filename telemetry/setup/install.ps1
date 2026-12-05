@@ -34,11 +34,13 @@ $TokenDefault = '__SYNERGIA_TOKEN__'
 $AgentSha256 = '__SYNERGIA_AGENT_SHA256__'
 $AgentB64 = '__SYNERGIA_AGENT_B64__'
 $TrustB64 = '__SYNERGIA_TRUST_B64__'
+$Networks = '__SYNERGIA_NETWORKS__'
 if ($ServerDefault -like '__SYNERGIA*') { $ServerDefault = '' }
 if ($TokenDefault -like '__SYNERGIA*') { $TokenDefault = '' }
 if ($AgentSha256 -like '__SYNERGIA*') { $AgentSha256 = '' }
 if ($AgentB64 -like '__SYNERGIA*') { $AgentB64 = '' }
 if ($TrustB64 -like '__SYNERGIA*') { $TrustB64 = '' }
+if ($Networks -like '__SYNERGIA*') { $Networks = '' }
 if (-not $Server) { $Server = $env:SYNERGIA_SERVER }
 if (-not $Server) { $Server = $ServerDefault }
 if ($Server) { $Server = $Server.TrimEnd('/') }
@@ -46,7 +48,11 @@ if (-not $env:SYNERGIA_ENROLL_TOKEN -and $TokenDefault) { $env:SYNERGIA_ENROLL_T
 
 function Say($m) { Write-Host "`n==> $m" -ForegroundColor Cyan }
 function Ok($m) { Write-Host "    OK  $m" }
-function Die($m) { Write-Host "`nERROR: $m" -ForegroundColor Red; exit 1 }
+function Die($m) {
+    Write-Host "`nERROR: $m" -ForegroundColor Red
+    Write-Host "`nSetup did not finish. Fix the problem above and run the same file again." -ForegroundColor Yellow
+    exit 1
+}
 
 $principalNow = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if ($principalNow.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -228,9 +234,15 @@ try {
             Check-Prereqs
             Install-Agent
             Use-EmbeddedTrust
-            Say 'Verifying your Claude account and enrolling'
             if (-not $Server) { $Server = Get-ConfiguredServer }
             if (-not $Server) { Die 'Pass -Server URL (from your enrollment invitation).' }
+            Say 'Checking your Claude account and the connection to Synergia'
+            $pre = @('preflight', '--server', $Server)
+            if ($Networks) { $pre += @('--networks', $Networks) }
+            if ($CaFile) { $pre += @('--ca-file', $CaFile) }
+            & $script:Py $AgentPath @pre --claude $script:Claude
+            if ($LASTEXITCODE -ne 0) { Die 'The checks above failed; nothing was changed.' }
+            Say 'Monitoring authorization'
             $enrollArgs = @('enroll', '--server', $Server)
             if ($CaFile) { $enrollArgs += @('--ca-file', $CaFile) }
             if ($AcceptDisclosure) { $enrollArgs += '--accept-disclosure' }
@@ -239,15 +251,22 @@ try {
             Invoke-Agent @('configure-otel')
             Say 'Sending the first quota report'
             Invoke-Agent @('report')
+            $telemetry = 'skipped'
             if (-not $NoTelemetryCheck) {
                 Say 'Checking that telemetry reaches the server (one zero-token Claude Code session)'
-                Invoke-Agent @('verify-telemetry', '--wait', '90')
+                & $script:Py $AgentPath verify-telemetry --wait 90 --claude $script:Claude
+                $telemetry = if ($LASTEXITCODE -eq 0) { 'confirmed' } else { 'not confirmed yet (it starts after Claude Code restarts)' }
             }
             Install-Scheduler
             Save-Installer
             if ($CaFile -and $CaFile.EndsWith('server-trust-install.pem')) { Remove-Item -Force $CaFile -ErrorAction SilentlyContinue }
             Say 'Installation complete'
-            Write-Host '    Restart any open Claude Code sessions to start sending telemetry.'
+            Write-Host "    OK  Connected securely to $Server" -ForegroundColor Green
+            Write-Host '    OK  Monitoring authorized and this computer enrolled' -ForegroundColor Green
+            Write-Host '    OK  First subscription-limits report sent' -ForegroundColor Green
+            Write-Host "    --  Usage telemetry: $telemetry"
+            Write-Host '    OK  Reports every 15 minutes in the background' -ForegroundColor Green
+            Write-Host '    Restart Claude Code (close all its windows and open it again).'
             Write-Host '    Start menu > Synergia has "Check status", "Repair" and "Stop monitoring".'
         }
         'status' {

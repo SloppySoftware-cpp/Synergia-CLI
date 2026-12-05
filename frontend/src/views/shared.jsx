@@ -48,23 +48,45 @@ function Row({ label, children }) {
 }
 
 // Connection checklist for one employee (used by the wizard and the detail dialog).
+const ENROLL_ERRORS = {
+  email_mismatch: "Their Claude Code is signed in with a different account than the one registered. Ask them to sign in with their work account and run the same setup file again.",
+  org_mismatch: "Their Claude account is not in the INGSOL organization. Check the account, or register the correct email.",
+  domain: "Their email domain is not allowed for enrollment.",
+  no_consent: "Monitoring was not authorized on their computer. They can run the same setup file again and type YES.",
+};
+
+// Real-time enrollment progress, from setup-file download to telemetry.
 export function ConnectionChecklist({ emp }) {
+  const inv = emp?.invitation || {};
+  const enrolled = emp?.status === "active" || emp?.status === "revoked" || !!emp?.consent_at;
   const items = [
-    ["Invitation redeemed on the employee's computer", emp?.status === "active" || emp?.status === "revoked", emp?.consent_at],
-    ["Quota agent connected", !!emp?.last_quota_at, emp?.last_quota_at],
+    ["Setup file downloaded", !!inv.downloaded_at || !!inv.last_seen_at || enrolled, inv.downloaded_at],
+    ["Employee's computer reached the server", !!inv.last_seen_at || enrolled, inv.last_seen_at,
+      inv.last_seen_ip ? `from ${inv.last_seen_ip}` : ""],
+    ["Monitoring authorized and computer enrolled", enrolled, emp?.consent_at],
+    ["First subscription-limits report", !!emp?.last_quota_at, emp?.last_quota_at],
     ["Telemetry received through the gateway", !!emp?.last_otel_at, emp?.last_otel_at],
     ["Claude account linked (UUID discovered)", !!emp?.account_uuid, null],
   ];
+  const err = inv.last_error && (!emp?.consent_at || (inv.last_error_at || 0) > emp.consent_at) ? inv.last_error : null;
   return (
-    <ul className="space-y-2.5">
-      {items.map(([label, done, at]) => (
-        <li key={label} className="flex items-center gap-3 text-sm">
-          {done ? <CheckCircle2 size={18} className="shrink-0 text-ok" /> : <Circle size={18} className="shrink-0 text-line" />}
-          <span className={done ? "text-ink" : "text-muted"}>{label}</span>
-          {done && at && <span className="ml-auto text-xs text-muted">{fmt.rel(at)}</span>}
-        </li>
-      ))}
-    </ul>
+    <>
+      <ul className="space-y-2.5">
+        {items.map(([label, done, at, extra]) => (
+          <li key={label} className="flex items-center gap-3 text-sm">
+            {done ? <CheckCircle2 size={18} className="shrink-0 text-ok" /> : <Circle size={18} className="shrink-0 text-line" />}
+            <span className={done ? "text-ink" : "text-muted"}>{label}</span>
+            {done && at && <span className="ml-auto whitespace-nowrap text-xs text-muted">{fmt.rel(at)}{extra ? ` ${extra}` : ""}</span>}
+          </li>
+        ))}
+      </ul>
+      {err && (
+        <div className="mt-4 rounded-control border border-warn/40 bg-warn/[0.08] p-3 text-[13px]">
+          <div className="font-medium">Last attempt was refused {inv.last_error_at ? fmt.rel(inv.last_error_at) : ""}</div>
+          <div className="mt-0.5 text-muted">{ENROLL_ERRORS[err] || `Reason: ${err}.`} The setup file is still valid.</div>
+        </div>
+      )}
+    </>
   );
 }
 

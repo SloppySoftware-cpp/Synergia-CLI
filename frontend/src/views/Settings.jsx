@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Bell, Monitor, Moon, Palette, PlugZap, Send, ShieldCheck, Sun } from "lucide-react";
 import { api, config } from "../api.js";
 import { Badge, Banner, Button, Card, CardHeader, Field, PageHeader, Segmented } from "../ui.jsx";
+import { OnboardingReadiness } from "./Readiness.jsx";
 
 const nums = (s) => s.split(/[,\s]+/).filter(Boolean).map(Number);
 
@@ -97,7 +98,7 @@ export default function Settings(props) {
 
   return (
     <>
-      <PageHeader eyebrow="Preferences" title="Settings" description="Connection, appearance and alerting." />
+      <PageHeader eyebrow="Preferences" title="Settings" description="Connection, employee onboarding network, appearance and alerting." />
       <div className="space-y-6">
         <Card>
           <CardHeader icon={PlugZap} title="Connection" description="Stored only in this browser."
@@ -123,6 +124,8 @@ export default function Settings(props) {
             </div>
           </form>
         </Card>
+
+        <OnboardingReadiness live={live} demo={data?.source === "demo"} isAdmin={props.isAdmin} />
 
         <Card>
           <CardHeader icon={Palette} title="Appearance" description="Light is the default. The choice is remembered in this browser." />

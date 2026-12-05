@@ -90,7 +90,7 @@ check("uninstall removes agent data", not os.path.exists(cred) and not os.path.e
 e2, t2 = employee("Synthetic Two", "synthetic.two@example.com")
 h2 = home("h2")
 rc, out = run(h2, ["install", "--server", SERVER, "--accept-disclosure"], "intruder@example.com", t2)
-check("wrong signed-in account refused", rc != 0 and "does not match" in out, out)
+check("wrong signed-in account refused before the disclosure", rc != 0 and "different account" in out and "DISCLOSURE" not in out, out)
 check("nothing configured after refusal", "OTEL" not in open(h2 + "/.claude/settings.json").read()
       and not os.path.exists(h2 + "/.config/synergia-agent/credential"))
 check("token still usable after refusal", store.redeem_invitation(t2)[1] == "ok")

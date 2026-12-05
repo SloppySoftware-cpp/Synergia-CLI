@@ -34,6 +34,7 @@ subscription quota, and reports missing telemetry as `null` (Unknown), never 0.
 | GET | `/api/employees/{id}/audit` | admin | Audit trail for one employee |
 | POST | `/api/onboarding/script` | admin | Render a personalised installer for a still-valid invitation |
 | GET | `/api/fleet` | viewer | Registered / connected / reporting / stale / near-limit counts |
+| GET | `/api/onboarding/readiness` | viewer | Gateway, certificate, approved networks, firewall (from provisioning), office connections; refused addresses for admins |
 | GET | `/api/telemetry/health` | viewer | Database, Prometheus, collector and gateway health |
 | GET | `/api/quota/history?employee_id=&hours=` | viewer | Actual quota history and reset events |
 | GET | `/api/quota/trend?hours=` | viewer | Org-wide hourly average/peak of actual quota |
@@ -55,7 +56,8 @@ requires TLS and `SYNERGIA_GATEWAY_ALLOWED_CIDRS`; requests from other networks 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | GET | `/healthz` | none | Liveness |
-| POST | `/ingest/v1/enroll` | single-use enrollment token | Exchange for an account-bound reporter credential |
+| POST | `/ingest/v1/preflight` | none (optional token) | Installer check before the disclosure: network, TLS, invitation state, signed-in account. Never consumes the invitation |
+| POST | `/ingest/v1/enroll` | single-use enrollment token | Exchange for an account-bound reporter credential. The same computer may re-send a just-used token for 15 minutes (lost response); the earlier credential is revoked |
 | POST | `/ingest/v1/quota` (alias `/api/quota/observations`) | reporter credential | Actual quota observation |
 | POST | `/ingest/v1/metrics` | reporter credential | Claude Code OTLP/JSON metrics, identity-checked, forwarded to the collector |
 | GET | `/ingest/v1/status` | reporter credential | Own enrollment status |
