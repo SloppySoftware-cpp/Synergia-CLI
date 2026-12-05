@@ -75,6 +75,9 @@ app = FastAPI(title="Synergia CLI Usage API", version=__version__, lifespan=life
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
+    # The dashboard is reached through an SSH tunnel; the local end may use any port
+    # (Windows often reserves 5186/8000). Loopback origins only; the API key is still required.
+    allow_origin_regex=r"^http://(127\.0\.0\.1|localhost):\d{1,5}$",
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["X-API-Key", "Content-Type"],
 )
